@@ -6,43 +6,187 @@ use App\Models\Order;
 use App\Models\TopUpTransaction;
 use App\Services\TopUp\TopUpProviderInterface;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
-class ProcessTopUp implements ShouldQueue
+class ProcessTopUp implements ShouldBeUnique, ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
     public int $tries = 3;
 
+    public int $uniqueFor = 300;
+
+    /**
+     * @var array<int, int>
+     */
+    public array $backoff = [10, 30, 60];
+
     public function __construct(
         public Order $order
     ) {}
 
+    public function uniqueId(): string
+    {
+        return (string) $this->order->id;
+    }
+
     public function handle(TopUpProviderInterface $provider): void
     {
-        $transaction = TopUpTransaction::firstOrCreate(
-            ['order_id' => $this->order->id],
-            ['provider' => 'mock', 'status' => 'pending']
-        );
+        $claim = DB::transaction(function (): ?array {
+            /** @var Order|null $lockedOrder */
+            $lockedOrder = Order::whereKey($this->order->id)
+                ->lockForUpdate()
+                ->first();
 
-        $transaction->increment('attempt_count');
+            if (! $lockedOrder) {
+                return null;
+            }
 
-        $result = $provider->process($this->order);
+            if (! in_array($lockedOrder->status, ['paid', 'processing'], true)) {
+                return null;
+            }
 
-        $transaction->update([
-            'status' => $result['status'],
-            'provider_reference_id' => $result['provider_reference_id'],
-            'response_payload' => $result['response_payload'],
-        ]);
+            /** @var TopUpTransaction $transaction */
+            $transaction = TopUpTransaction::where('order_id', $lockedOrder->id)
+                ->lockForUpdate()
+                ->first()
+                ?? TopUpTransaction::create([
+                    'order_id' => $lockedOrder->id,
+                    'provider' => 'mock',
+                    'idempotency_key' => "TOPUP-{$lockedOrder->order_number}",
+                    'status' => 'pending',
+                    'attempt_count' => 0,
+                    'reconciliation_required' => false,
+                ]);
 
-        if ($result['status'] === 'success') {
-            $this->order->update(['status' => 'success']);
-        } elseif ($result['status'] === 'failed') {
-            $this->order->update(['status' => 'failed']);
+            if ($transaction->status === 'success') {
+                if ($lockedOrder->status !== 'success') {
+                    $lockedOrder->update(['status' => 'success']);
+                }
+
+                return null;
+            }
+
+            if (
+                $transaction->status !== 'pending'
+                || $transaction->reconciliation_required
+                || $transaction->submitted_at !== null
+            ) {
+                Log::warning('Skipping top-up submission; transaction already claimed or requires reconciliation', [
+                    'order_id' => $lockedOrder->id,
+                    'transaction_id' => $transaction->id,
+                    'status' => $transaction->status,
+                    'reconciliation_required' => $transaction->reconciliation_required,
+                ]);
+
+                return null;
+            }
+
+            $idempotencyKey = $transaction->idempotency_key ?? "TOPUP-{$lockedOrder->order_number}";
+
+            if ($lockedOrder->status === 'paid') {
+                $lockedOrder->update(['status' => 'processing']);
+            }
+
+            $transaction->update([
+                'idempotency_key' => $idempotencyKey,
+                'status' => 'in_flight',
+                'submitted_at' => now(),
+                'reconciliation_required' => true,
+                'attempt_count' => $transaction->attempt_count + 1,
+                'request_payload' => [
+                    'idempotency_key' => $idempotencyKey,
+                    'order_number' => $lockedOrder->order_number,
+                    'product_id' => $lockedOrder->product_id,
+                    'game_account_id' => $lockedOrder->game_account_id,
+                    'game_server_id' => $lockedOrder->game_server_id,
+                ],
+            ]);
+
+            return [
+                'order' => $lockedOrder,
+                'transaction_id' => $transaction->id,
+            ];
+        });
+
+        if ($claim === null) {
+            return;
         }
-        // kalau 'pending', order tetap 'paid', nunggu retry/proses manual
+
+        /** @var Order $lockedOrder */
+        $lockedOrder = $claim['order'];
+        $transactionId = $claim['transaction_id'];
+
+        try {
+            $result = $provider->process($lockedOrder);
+        } catch (\Throwable $e) {
+            TopUpTransaction::whereKey($transactionId)->update([
+                'status' => 'reconciling',
+                'reconciliation_required' => true,
+                'response_payload' => [
+                    'reconciliation_required' => true,
+                    'error' => $e->getMessage(),
+                    'occurred_at' => now()->toIso8601String(),
+                ],
+            ]);
+
+            Log::error('Top-up provider call failed with uncertain outcome; reconciliation required', [
+                'order_id' => $lockedOrder->id,
+                'transaction_id' => $transactionId,
+                'error' => $e->getMessage(),
+            ]);
+
+            return;
+        }
+
+        $providerStatus = (string) ($result['status'] ?? 'pending');
+
+        DB::transaction(function () use ($lockedOrder, $transactionId, $result, $providerStatus): void {
+            $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+            $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
+
+            if (! $order || ! $transaction) {
+                return;
+            }
+
+            if ($providerStatus === 'success') {
+                $transaction->update([
+                    'status' => 'success',
+                    'reconciliation_required' => false,
+                    'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
+                    'response_payload' => $result['response_payload'] ?? null,
+                ]);
+                $order->update(['status' => 'success']);
+
+                return;
+            }
+
+            if ($providerStatus === 'failed') {
+                $transaction->update([
+                    'status' => 'failed',
+                    'reconciliation_required' => false,
+                    'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
+                    'response_payload' => $result['response_payload'] ?? null,
+                ]);
+                $order->update(['status' => 'failed']);
+
+                return;
+            }
+
+            // Provider returned 'pending' (or unknown): keep reconciliation_required = true
+            // and status = 'reconciling' so no blind second submission can occur.
+            $transaction->update([
+                'status' => 'reconciling',
+                'reconciliation_required' => true,
+                'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
+                'response_payload' => $result['response_payload'] ?? null,
+            ]);
+        });
     }
 }

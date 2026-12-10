@@ -25,14 +25,23 @@ class PaymentWebhookController extends Controller
             'processed' => false,
         ]);
 
+        if (! $this->webhookService->hasRequiredFields($payload)) {
+            return response()->json(['message' => 'Missing or invalid webhook payload fields.'], 422);
+        }
+
         if (! $this->webhookService->isValidSignature($payload)) {
             return response()->json(['message' => 'Invalid signature.'], 403);
         }
 
         $log->update(['signature_valid' => true]);
 
-        $this->webhookService->process($payload, $log);
+        $outcome = $this->webhookService->process($payload, $log);
 
-        return response()->json(['message' => 'Webhook processed.']);
+        return match ($outcome) {
+            'payment_not_found' => response()->json(['message' => 'Payment not found.'], 404),
+            'amount_mismatch' => response()->json(['message' => 'Gross amount mismatch.'], 422),
+            'invalid_status' => response()->json(['message' => 'Unsupported transaction status.'], 422),
+            default => response()->json(['message' => 'Webhook processed.']),
+        };
     }
 }

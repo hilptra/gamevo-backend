@@ -17,9 +17,11 @@ class PaymentResource extends JsonResource
         return [
             'id' => $this->id,
             'order_id' => $this->order_id,
+            'attempt_number' => $this->attempt_number,
             'midtrans_order_id' => $this->midtrans_order_id,
             'amount' => $this->amount,
-            'status' => $this->status,
+            'status' => $this->status instanceof \BackedEnum ? $this->status->value : $this->status,
+            'snap_expires_at' => $this->snap_expires_at,
         ];
     }
 }

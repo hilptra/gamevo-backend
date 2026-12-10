@@ -14,16 +14,21 @@ class TopUpTransaction extends Model
         'order_id',
         'provider',
         'provider_reference_id',
+        'idempotency_key',
         'status',
         'request_payload',
         'response_payload',
         'attempt_count',
+        'submitted_at',
+        'reconciliation_required',
     ];
 
     protected $casts = [
         'request_payload' => 'array',
         'response_payload' => 'array',
         'attempt_count' => 'integer',
+        'submitted_at' => 'datetime',
+        'reconciliation_required' => 'boolean',
     ];
 
     public function order(): BelongsTo

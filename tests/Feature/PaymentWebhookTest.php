@@ -1,28 +1,64 @@
 <?php
 
+use App\Enums\PaymentStatus;
+use App\Jobs\ProcessTopUp;
 use App\Models\Game;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\Product;
 use App\Models\User;
-use App\Jobs\ProcessTopUp;
 use Illuminate\Support\Facades\Queue;
 
-function buildWebhookPayload(string $orderId, string $grossAmount, string $status = 'settlement'): array
-{
+function buildWebhookPayload(
+    string $orderId,
+    string $grossAmount,
+    string $status = 'settlement',
+    ?string $fraudStatus = null
+): array {
     $statusCode = '200';
-    $serverKey = config('services.midtrans.server_key');
-    $signature = hash('sha512', $orderId . $statusCode . $grossAmount . $serverKey);
+    $serverKey = (string) config('services.midtrans.server_key');
+    $signature = hash('sha512', $orderId.$statusCode.$grossAmount.$serverKey);
 
-    return [
+    $payload = [
         'order_id' => $orderId,
         'status_code' => $statusCode,
         'gross_amount' => $grossAmount,
         'transaction_status' => $status,
-        'transaction_id' => 'test-' . uniqid(),
+        'transaction_id' => 'test-'.uniqid(),
         'payment_type' => 'bank_transfer',
         'signature_key' => $signature,
     ];
+
+    if ($fraudStatus !== null) {
+        $payload['fraud_status'] = $fraudStatus;
+    }
+
+    return $payload;
+}
+
+function createOrderWithPendingPayment(string $orderNumber, float $amount = 20000): array
+{
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => $amount]);
+    $order = Order::create([
+        'order_number' => $orderNumber,
+        'user_id' => $user->id,
+        'product_id' => $product->id,
+        'game_account_id' => '123',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $amount,
+        'status' => 'pending',
+    ]);
+    $payment = Payment::create([
+        'order_id' => $order->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $orderNumber,
+        'amount' => $amount,
+        'status' => PaymentStatus::PENDING,
+    ]);
+
+    return [$order, $payment];
 }
 
 it('menolak webhook dengan signature tidak valid', function () {
@@ -35,66 +71,192 @@ it('menolak webhook dengan signature tidak valid', function () {
     $this->assertDatabaseHas('payment_webhook_logs', ['signature_valid' => false]);
 });
 
+it('menolak webhook dengan field wajib yang tidak lengkap', function () {
+    $response = $this->postJson('/api/webhooks/payment', [
+        'order_id' => 'ORD-MISSING',
+    ]);
+
+    $response->assertStatus(422);
+    $this->assertDatabaseHas('payment_webhook_logs', ['signature_valid' => false, 'processed' => false]);
+});
+
+it('mengembalikan 404 jika order_id webhook tidak ditemukan', function () {
+    $payload = buildWebhookPayload('ORD-TIDAK-ADA', '20000.00');
+
+    $this->postJson('/api/webhooks/payment', $payload)
+        ->assertStatus(404);
+});
+
+it('menolak webhook jika gross_amount tidak sesuai dengan nominal pembayaran', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-AMT-001', 20000);
+
+    $payload = buildWebhookPayload('ORD-AMT-001', '1000.00', 'settlement');
+
+    $this->postJson('/api/webhooks/payment', $payload)
+        ->assertStatus(422);
+
+    expect($order->fresh()->status)->toBe('pending');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING);
+    Queue::assertNothingPushed();
+});
+
 it('memproses webhook settlement dan dispatch job top up', function () {
     Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-TEST-001', 20000);
 
-    $user = User::factory()->create();
-    $game = Game::factory()->create(['requires_server_id' => false]);
-    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 20000]);
-    $order = Order::create([
-        'order_number' => 'ORD-TEST-001',
-        'user_id' => $user->id,
-        'product_id' => $product->id,
-        'game_account_id' => '123',
-        'product_name_snapshot' => $product->name,
-        'price_snapshot' => 20000,
-        'status' => 'pending',
-    ]);
-    Payment::create([
-        'order_id' => $order->id,
-        'midtrans_order_id' => 'ORD-TEST-001',
-        'amount' => 20000,
-        'status' => 'pending',
-    ]);
+    $payload = buildWebhookPayload('ORD-TEST-001', '20000.00', 'settlement');
 
-    $payload = buildWebhookPayload('ORD-TEST-001', '20000.00');
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
 
-    $response = $this->postJson('/api/webhooks/payment', $payload);
-
-    $response->assertStatus(200);
     expect($order->fresh()->status)->toBe('paid');
-    expect(Payment::where('order_id', $order->id)->first()->status)->toBe('settlement');
-    Queue::assertPushed(ProcessTopUp::class);
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID);
+    expect($payment->fresh()->provider_status)->toBe('settlement');
+    Queue::assertPushed(ProcessTopUp::class, 1);
+});
+
+it('memproses webhook capture dengan fraud_status accept dan dispatch job top up', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CAP-ACCEPT', 20000);
+
+    $payload = buildWebhookPayload('ORD-CAP-ACCEPT', '20000.00', 'capture', 'accept');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('paid');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID);
+    expect($payment->fresh()->provider_status)->toBe('capture');
+    expect($payment->fresh()->fraud_status)->toBe('accept');
+    Queue::assertPushed(ProcessTopUp::class, 1);
+});
+
+it('capture dengan fraud_status challenge tidak memicu top up fulfillment', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CAP-CHAL', 20000);
+
+    $payload = buildWebhookPayload('ORD-CAP-CHAL', '20000.00', 'capture', 'challenge');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('pending');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::CHALLENGED);
+    expect($payment->fresh()->fraud_status)->toBe('challenge');
+    Queue::assertNothingPushed();
+});
+
+it('capture dengan fraud_status deny menandai gagal dan tidak memicu fulfillment', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CAP-DENY', 20000);
+
+    $payload = buildWebhookPayload('ORD-CAP-DENY', '20000.00', 'capture', 'deny');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('failed');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::FAILED);
+    Queue::assertNothingPushed();
+});
+
+it('notifikasi pending menjaga status pending tanpa memicu fulfillment', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-PEND-001', 20000);
+
+    $payload = buildWebhookPayload('ORD-PEND-001', '20000.00', 'pending');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('pending');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING);
+    Queue::assertNothingPushed();
+});
+
+it('notifikasi expire menandai order dan payment expired', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-EXP-001', 20000);
+
+    $payload = buildWebhookPayload('ORD-EXP-001', '20000.00', 'expire');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('expired');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::EXPIRED);
+    Queue::assertNothingPushed();
+});
+
+it('notifikasi cancel menandai order failed dan payment cancelled', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CAN-001', 20000);
+
+    $payload = buildWebhookPayload('ORD-CAN-001', '20000.00', 'cancel');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('failed');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::CANCELLED);
+    Queue::assertNothingPushed();
+});
+
+it('notifikasi deny menandai order dan payment failed', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-DENY-001', 20000);
+
+    $payload = buildWebhookPayload('ORD-DENY-001', '20000.00', 'deny');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($order->fresh()->status)->toBe('failed');
+    expect($payment->fresh()->status)->toBe(PaymentStatus::FAILED);
+    Queue::assertNothingPushed();
 });
 
 it('webhook yang sama dikirim dua kali tidak memproses ulang (idempotent)', function () {
-    $user = User::factory()->create();
-    $game = Game::factory()->create(['requires_server_id' => false]);
-    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 20000]);
-    $order = Order::create([
-        'order_number' => 'ORD-TEST-002',
-        'user_id' => $user->id,
-        'product_id' => $product->id,
-        'game_account_id' => '123',
-        'product_name_snapshot' => $product->name,
-        'price_snapshot' => 20000,
-        'status' => 'pending',
-    ]);
-    Payment::create([
-        'order_id' => $order->id,
-        'midtrans_order_id' => 'ORD-TEST-002',
-        'amount' => 20000,
-        'status' => 'pending',
-    ]);
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-TEST-002', 20000);
 
-    $payload = buildWebhookPayload('ORD-TEST-002', '20000.00');
+    $payload = buildWebhookPayload('ORD-TEST-002', '20000.00', 'settlement');
 
-    $this->postJson('/api/webhooks/payment', $payload);
-    $firstPaidAt = Payment::where('order_id', $order->id)->first()->paid_at;
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+    $firstPaidAt = $payment->fresh()->paid_at;
 
-    sleep(1);
-    $this->postJson('/api/webhooks/payment', $payload);
-    $secondPaidAt = Payment::where('order_id', $order->id)->first()->paid_at;
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+    $secondPaidAt = $payment->fresh()->paid_at;
 
     expect($firstPaidAt->toDateTimeString())->toBe($secondPaidAt->toDateTimeString());
+    Queue::assertPushed(ProcessTopUp::class, 1);
+});
+
+it('notifikasi capture accept berulang bersifat idempotent dan tidak dispatch job dua kali', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CAP-DUP', 20000);
+
+    $payload = buildWebhookPayload('ORD-CAP-DUP', '20000.00', 'capture', 'accept');
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
+});
+
+it('melindungi state terminal dari transisi mundur dan refund tidak memicu fulfillment', function () {
+    Queue::fake();
+    [$expiredOrder, $expiredPayment] = createOrderWithPendingPayment('ORD-TERM-001', 20000);
+    $expiredOrder->update(['status' => 'expired']);
+    $expiredPayment->update(['status' => PaymentStatus::EXPIRED, 'provider_status' => 'expire']);
+
+    $settlementPayload = buildWebhookPayload('ORD-TERM-001', '20000.00', 'settlement');
+    $this->postJson('/api/webhooks/payment', $settlementPayload)->assertStatus(200);
+
+    expect($expiredPayment->fresh()->status)->toBe(PaymentStatus::EXPIRED);
+    expect($expiredOrder->fresh()->status)->toBe('expired');
+    Queue::assertNothingPushed();
+
+    [$paidOrder, $paidPayment] = createOrderWithPendingPayment('ORD-REF-001', 20000);
+    $paidOrder->update(['status' => 'success']);
+    $paidPayment->update(['status' => PaymentStatus::PAID, 'provider_status' => 'settlement']);
+
+    $refundPayload = buildWebhookPayload('ORD-REF-001', '20000.00', 'refund');
+    $this->postJson('/api/webhooks/payment', $refundPayload)->assertStatus(200);
+
+    expect($paidPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED);
+    Queue::assertNothingPushed();
 });

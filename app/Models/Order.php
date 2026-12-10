@@ -2,9 +2,11 @@
 
 namespace App\Models;
 
+use App\Enums\PaymentStatus;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Order extends Model
@@ -38,7 +40,21 @@ class Order extends Model
 
     public function payment(): HasOne
     {
-        return $this->hasOne(Payment::class);
+        return $this->hasOne(Payment::class)->latestOfMany('attempt_number');
+    }
+
+    public function payments(): HasMany
+    {
+        return $this->hasMany(Payment::class)->orderBy('attempt_number');
+    }
+
+    public function activePayment(): HasOne
+    {
+        return $this->hasOne(Payment::class)->whereIn('status', [
+            PaymentStatus::PENDING->value,
+            PaymentStatus::PAID->value,
+            PaymentStatus::CHALLENGED->value,
+        ]);
     }
 
     public function topUpTransaction(): HasOne
