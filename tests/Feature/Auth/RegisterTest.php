@@ -1,6 +1,11 @@
 <?php
 
 use App\Models\User;
+use Illuminate\Support\Facades\RateLimiter;
+
+beforeEach(function () {
+    RateLimiter::clear(md5('register127.0.0.1'));
+});
 
 it('berhasil register dengan data valid', function () {
     $response = $this->postJson('/api/auth/register', [
@@ -66,4 +71,22 @@ it('mass assignment User::create mengabaikan role dan mekanisme internal tetap b
 
     $user->forceFill(['role' => 'admin'])->save();
     expect($user->fresh()->role)->toBe('admin');
+});
+
+it('membatasi request registrasi melebihi 5 per menit dengan 429', function () {
+    for ($i = 1; $i <= 5; $i++) {
+        $this->postJson('/api/auth/register', [
+            'name' => "User {$i}",
+            'email' => "ratelimit{$i}@example.com",
+            'password' => 'password123',
+            'password_confirmation' => 'password123',
+        ])->assertStatus(201);
+    }
+
+    $this->postJson('/api/auth/register', [
+        'name' => 'User 6',
+        'email' => 'ratelimit6@example.com',
+        'password' => 'password123',
+        'password_confirmation' => 'password123',
+    ])->assertStatus(429);
 });

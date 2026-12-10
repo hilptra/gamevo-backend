@@ -10,18 +10,13 @@ use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\PaymentWebhookController;
 use App\Http\Controllers\Api\ProductController;
 use App\Http\Controllers\Api\ProfileController;
-use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
-
-Route::get('/user', function (Request $request) {
-    return $request->user();
-})->middleware('auth:sanctum');
 
 // Auth Routes
 Route::prefix('auth')->group(function() {
 
     // Register
-    Route::post('register', RegisterController::class);
+    Route::post('register', RegisterController::class)->middleware('throttle:register');
 
     // Login
     Route::post('login', [LoginController::class, 'login'])->middleware('throttle:5,1');

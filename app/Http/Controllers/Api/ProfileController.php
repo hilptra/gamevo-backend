@@ -8,12 +8,13 @@ use App\Http\Requests\Auth\UpdateProfileRequest;
 use App\Http\Resources\UserResource;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 
 class ProfileController extends Controller
 {
-    public function show(Request $request): JsonResponse {
-
+    public function show(Request $request): JsonResponse
+    {
         return response()->json([
             'data' => [
                 'user' => new UserResource($request->user()),
@@ -21,33 +22,44 @@ class ProfileController extends Controller
         ], 200);
     }
 
-    public function update(UpdateProfileRequest $request): JsonResponse {
-
+    public function update(UpdateProfileRequest $request): JsonResponse
+    {
         $user = $request->user();
+        $validated = $request->validated();
 
-        $user->update($request->validated());
+        $emailChanged = array_key_exists('email', $validated) && $validated['email'] !== $user->email;
+
+        DB::transaction(function () use ($user, $validated, $emailChanged): void {
+            $user->fill($validated);
+
+            if ($emailChanged) {
+                $user->forceFill(['email_verified_at' => null]);
+            }
+
+            $user->save();
+        });
 
         return response()->json([
             'data' => [
-                'user' => new UserResource($user->fresh())
+                'user' => new UserResource($user->fresh()),
             ],
-            'message' => 'Profil berhasil diperbarui'
+            'message' => 'Profil berhasil diperbarui',
         ]);
     }
 
-    public function changePassword (ChangePasswordRequest $request) {
-
+    public function changePassword(ChangePasswordRequest $request): JsonResponse
+    {
         $user = $request->user();
 
         $user->forceFill([
             'password' => Hash::make($request->password),
         ])->save();
 
-        $user->tokens()->where('id','!=', $request->user()->currentAccessToken()->id)->delete();
+        $user->tokens()->where('id', '!=', $request->user()->currentAccessToken()->id)->delete();
 
         return response()->json([
             'data' => new UserResource($user->fresh()),
-            'message' => 'Password berhasil diubah'
+            'message' => 'Password berhasil diubah',
         ]);
     }
 }
