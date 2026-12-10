@@ -57,22 +57,26 @@ Route::middleware('auth:sanctum')->group(function() {
     Route::put('profile/password', [ProfileController::class, 'changePassword']);
 
     // Order
-    Route::post('games/{game}/validate-account', [OrderController::class, 'validateAccount']);
+    Route::post('games/{game}/validate-account', [OrderController::class, 'validateAccount'])
+        ->middleware('throttle:validate-account');
     Route::get('orders', [OrderController::class, 'index']);
-    Route::post('orders', [OrderController::class, 'store']);
+    Route::post('orders', [OrderController::class, 'store'])
+        ->middleware('throttle:orders');
     Route::get('orders/{order}', [OrderController::class, 'show']);
 
     // Payment
-    Route::post('payments', [PaymentController::class, 'store']);
+    Route::post('payments', [PaymentController::class, 'store'])
+        ->middleware('throttle:payments');
 });
 
 // Game Routes
-Route::get('games',[GameController::class,'index']);
-Route::get('games/{slug}',[GameController::class,'show']);
+Route::get('games', [GameController::class, 'index'])->middleware('throttle:catalog');
+Route::get('games/{slug}', [GameController::class, 'show'])->middleware('throttle:catalog');
 
 // Product Routes
-Route::get('products',[ProductController::class,'index']);
+Route::get('products', [ProductController::class, 'index'])->middleware('throttle:catalog');
 
 // Webhook
-Route::post('webhooks/payment', [PaymentWebhookController::class, 'handle']);
+Route::post('webhooks/payment', [PaymentWebhookController::class, 'handle'])
+    ->middleware('throttle:webhooks');
 

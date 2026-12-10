@@ -50,7 +50,11 @@ return [
     |
     */
 
-    'expiration' => null,
+    'expiration' => ($expiration = filter_var(
+        env('SANCTUM_EXPIRATION'),
+        FILTER_VALIDATE_INT,
+        ['options' => ['min_range' => 1]]
+    )) !== false ? $expiration : null,
 
     /*
     |--------------------------------------------------------------------------

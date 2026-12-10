@@ -1,8 +1,11 @@
 <?php
 
 use App\Models\Game;
+use App\Models\Order;
 use App\Models\Product;
 use App\Models\User;
+use App\Services\OrderService;
+use Illuminate\Validation\ValidationException;
 
 it('berhasil membuat order dengan price snapshot', function () {
     $user = User::factory()->create();
@@ -30,6 +33,88 @@ it('gagal membuat order jika game butuh server id tapi tidak diisi', function ()
     ]);
 
     $response->assertStatus(422)->assertJsonValidationErrors('game_server_id');
+});
+
+it('menolak order untuk game nonaktif atau produk nonaktif', function () {
+    $user = User::factory()->create();
+    $inactiveGame = Game::factory()->create(['is_active' => false, 'requires_server_id' => false]);
+    $productOfInactiveGame = Product::factory()->create(['game_id' => $inactiveGame->id, 'is_active' => true]);
+
+    $this->actingAs($user, 'sanctum')->postJson('/api/orders', [
+        'product_id' => $productOfInactiveGame->id,
+        'game_account_id' => '123456789',
+    ])->assertStatus(422)->assertJsonValidationErrors('product_id');
+
+    $activeGame = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $inactiveProduct = Product::factory()->create(['game_id' => $activeGame->id, 'is_active' => false]);
+
+    $this->actingAs($user, 'sanctum')->postJson('/api/orders', [
+        'product_id' => $inactiveProduct->id,
+        'game_account_id' => '123456789',
+    ])->assertStatus(422)->assertJsonValidationErrors('product_id');
+});
+
+it('menolak order jika produk bukan milik game yang dipilih', function () {
+    $user = User::factory()->create();
+    $gameA = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $gameB = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $productA = Product::factory()->create(['game_id' => $gameA->id, 'is_active' => true]);
+
+    $this->actingAs($user, 'sanctum')->postJson('/api/orders', [
+        'game_id' => $gameB->id,
+        'product_id' => $productA->id,
+        'game_account_id' => '123456789',
+    ])->assertStatus(422)->assertJsonValidationErrors('product_id');
+});
+
+it('mengabaikan harga dari frontend dan selalu memakai harga database', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 35000]);
+
+    $response = $this->actingAs($user, 'sanctum')->postJson('/api/orders', [
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+        'price' => 100,
+        'price_snapshot' => 100,
+    ]);
+
+    $response->assertStatus(201)->assertJsonPath('data.price', '35000.00');
+});
+
+it('service layer menolak order jika game atau produk dinonaktifkan sebelum penyimpanan', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'is_active' => false]);
+
+    expect(fn () => app(OrderService::class)->createOrder($user, $product, '123456789', null))
+        ->toThrow(ValidationException::class);
+
+    $product->update(['is_active' => true]);
+    $game->update(['is_active' => false]);
+
+    expect(fn () => app(OrderService::class)->createOrder($user, $product, '123456789', null))
+        ->toThrow(ValidationException::class);
+});
+
+it('validasi akun game memvalidasi game_server_id dengan benar', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['is_active' => true, 'requires_server_id' => true]);
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/games/{$game->id}/validate-account", [
+            'game_account_id' => '123456789',
+        ])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('game_server_id');
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/games/{$game->id}/validate-account", [
+            'game_account_id' => '123456789',
+            'game_server_id' => '2001',
+        ])
+        ->assertStatus(200)
+        ->assertJsonPath('data.valid', true);
 });
 
 it('price snapshot tidak berubah walau harga produk diubah setelahnya', function () {
@@ -65,20 +150,44 @@ it('user tidak bisa melihat order milik user lain', function () {
     $response->assertStatus(403);
 });
 
-it('riwayat order hanya menampilkan order milik user yang login', function () {
+it('riwayat order hanya menampilkan order milik user yang login dan mendukung pagination', function () {
     $user = User::factory()->create();
     $other = User::factory()->create();
     $game = Game::factory()->create(['requires_server_id' => false]);
     $product = Product::factory()->create(['game_id' => $game->id]);
 
-    $this->actingAs($user, 'sanctum')->postJson('/api/orders', [
-        'product_id' => $product->id, 'game_account_id' => '111',
-    ]);
-    $this->actingAs($other, 'sanctum')->postJson('/api/orders', [
-        'product_id' => $product->id, 'game_account_id' => '222',
+    foreach (range(1, 20) as $i) {
+        Order::create([
+            'order_number' => "ORD-PAG-U1-{$i}",
+            'user_id' => $user->id,
+            'product_id' => $product->id,
+            'game_account_id' => '111',
+            'product_name_snapshot' => $product->name,
+            'price_snapshot' => $product->price,
+            'status' => 'pending',
+        ]);
+    }
+
+    Order::create([
+        'order_number' => 'ORD-PAG-U2-1',
+        'user_id' => $other->id,
+        'product_id' => $product->id,
+        'game_account_id' => '222',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $product->price,
+        'status' => 'pending',
     ]);
 
-    $response = $this->actingAs($user, 'sanctum')->getJson('/api/orders');
+    $this->actingAs($user, 'sanctum')
+        ->getJson('/api/orders')
+        ->assertStatus(200)
+        ->assertJsonCount(15, 'data')
+        ->assertJsonPath('meta.total', 20)
+        ->assertJsonPath('meta.per_page', 15);
 
-    $response->assertStatus(200)->assertJsonCount(1, 'data');
+    $this->actingAs($user, 'sanctum')
+        ->getJson('/api/orders?per_page=999')
+        ->assertStatus(200)
+        ->assertJsonCount(20, 'data')
+        ->assertJsonPath('meta.per_page', 50);
 });

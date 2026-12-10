@@ -12,18 +12,27 @@ use App\Models\Product;
 use App\Services\OrderService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 
 class OrderController extends Controller
 {
+    private const MAX_PER_PAGE = 50;
+
+    private const DEFAULT_PER_PAGE = 15;
+
     public function __construct(
         private readonly OrderService $orderService
     ) {}
 
     public function validateAccount(ValidateGameAccountRequest $request, Game $game): JsonResponse
     {
+        if (! $game->is_active) {
+            return response()->json(['message' => 'Game tidak tersedia.'], 404);
+        }
+
         $result = $this->orderService->validateGameAccount(
-            $request->game_account_id,
-            $request->game_server_id
+            $request->validated('game_account_id'),
+            $request->validated('game_server_id')
         );
 
         return response()->json(['data' => $result]);
@@ -31,13 +40,15 @@ class OrderController extends Controller
 
     public function store(StoreOrderRequest $request): JsonResponse
     {
-        $product = Product::findOrFail($request->product_id);
+        $validated = $request->validated();
+        $product = Product::findOrFail($validated['product_id']);
 
         $order = $this->orderService->createOrder(
             user: $request->user(),
             product: $product,
-            gameAccountId: $request->game_account_id,
-            gameServerId: $request->game_server_id
+            gameAccountId: $validated['game_account_id'],
+            gameServerId: $validated['game_server_id'] ?? null,
+            expectedGameId: isset($validated['game_id']) ? (int) $validated['game_id'] : null,
         );
 
         return response()->json([
@@ -48,21 +59,26 @@ class OrderController extends Controller
 
     public function index(Request $request): JsonResponse
     {
+        $validated = $request->validate([
+            'per_page' => ['nullable', 'integer', 'min:1'],
+        ]);
+
+        $perPage = min(
+            max((int) ($validated['per_page'] ?? self::DEFAULT_PER_PAGE), 1),
+            self::MAX_PER_PAGE
+        );
+
         $orders = $request->user()
             ->orders()
             ->latest()
-            ->get();
+            ->paginate($perPage);
 
-        return response()->json([
-            'data' => OrderResource::collection($orders),
-        ]);
+        return OrderResource::collection($orders)->response();
     }
 
     public function show(Request $request, Order $order): JsonResponse
     {
-        if ($order->user_id !== $request->user()->id) {
-            return response()->json(['message' => 'Tidak diizinkan.'], 403);
-        }
+        Gate::authorize('view', $order);
 
         return response()->json([
             'data' => new OrderResource($order),

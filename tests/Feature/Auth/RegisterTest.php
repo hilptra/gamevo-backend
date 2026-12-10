@@ -53,3 +53,17 @@ it('gagal register jika konfirmasi password tidak cocok', function () {
 
     $response->assertStatus(422)->assertJsonValidationErrors('password');
 });
+
+it('mass assignment User::create mengabaikan role dan mekanisme internal tetap bisa menetapkan role', function () {
+    $user = User::create([
+        'name' => 'Mass Assign Test',
+        'email' => 'mass@example.com',
+        'password' => 'password123',
+        'role' => 'admin',
+    ])->refresh();
+
+    expect($user->role)->toBe('customer');
+
+    $user->forceFill(['role' => 'admin'])->save();
+    expect($user->fresh()->role)->toBe('admin');
+});
