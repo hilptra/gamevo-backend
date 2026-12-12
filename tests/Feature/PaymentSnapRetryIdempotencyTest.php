@@ -14,6 +14,7 @@ use App\Services\Midtrans\MidtransSnapClient;
 use App\Services\PaymentReconciliationService;
 use App\Services\PaymentService;
 use App\Services\PaymentWebhookService;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Queue;
 
 function createSnapRetryOrder(User $user, float $price = 45000, string $orderNumber = ''): Order
@@ -500,4 +501,101 @@ it('webhook dan reconciliation tetap kompatibel setelah retry definitive failure
     expect($reconcileResult['outcome'])->toBe('processed')
         ->and($uncertainPayment->fresh()->status)->toBe(PaymentStatus::EXPIRED)
         ->and($uncertainOrder->fresh()->status)->toBe('expired');
+});
+
+it('snap token belum kedaluwarsa saat snap_expires_at lebih besar dari now() dapat digunakan kembali', function () {
+    $frozenNow = Carbon::create(2026, 12, 12, 15, 0, 0);
+    Carbon::setTestNow($frozenNow);
+
+    try {
+        $user = User::factory()->create();
+        $order = createSnapRetryOrder($user, 45000, 'ORD-SNAP-BOUND-VALID');
+
+        $payment = Payment::create([
+            'order_id' => $order->id,
+            'attempt_number' => 1,
+            'midtrans_order_id' => $order->order_number,
+            'snap_token' => 'still-valid-token',
+            'snap_expires_at' => $frozenNow->copy()->addSecond(),
+            'amount' => $order->price_snapshot,
+            'status' => PaymentStatus::PENDING,
+            'provider_status' => 'pending',
+        ]);
+
+        expect($payment->hasValidSnapToken())->toBeTrue()
+            ->and($payment->isSnapTokenExpired())->toBeFalse();
+
+        $this->mock(MidtransSnapClient::class, function ($mock) {
+            $mock->shouldNotReceive('getSnapToken');
+        });
+
+        $this->actingAs($user, 'sanctum')
+            ->postJson('/api/payments', ['order_id' => $order->id])
+            ->assertStatus(200)
+            ->assertJsonPath('data.snap_token', 'still-valid-token');
+
+        expect(Payment::where('order_id', $order->id)->count())->toBe(1);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+it('batas kedaluwarsa snap_expires_at inklusif pada == now() sehingga memicu attempt baru bukan 409 snap_uncertain', function () {
+    $frozenNow = Carbon::create(2026, 12, 12, 15, 0, 0);
+    Carbon::setTestNow($frozenNow);
+
+    try {
+        $user = User::factory()->create();
+
+        $pastOrder = createSnapRetryOrder($user, 45000, 'ORD-SNAP-BOUND-PAST');
+        $pastPayment = Payment::create([
+            'order_id' => $pastOrder->id,
+            'attempt_number' => 1,
+            'midtrans_order_id' => $pastOrder->order_number,
+            'snap_token' => 'past-token',
+            'snap_expires_at' => $frozenNow->copy()->subSecond(),
+            'amount' => $pastOrder->price_snapshot,
+            'status' => PaymentStatus::PENDING,
+            'provider_status' => 'pending',
+        ]);
+
+        expect($pastPayment->hasValidSnapToken())->toBeFalse()
+            ->and($pastPayment->isSnapTokenExpired())->toBeTrue();
+
+        $exactOrder = createSnapRetryOrder($user, 45000, 'ORD-SNAP-BOUND-EXACT');
+        $exactPayment = Payment::create([
+            'order_id' => $exactOrder->id,
+            'attempt_number' => 1,
+            'midtrans_order_id' => $exactOrder->order_number,
+            'snap_token' => 'exact-boundary-token',
+            'snap_expires_at' => $frozenNow->copy(),
+            'amount' => $exactOrder->price_snapshot,
+            'status' => PaymentStatus::PENDING,
+            'provider_status' => 'pending',
+        ]);
+
+        expect($exactPayment->hasValidSnapToken())->toBeFalse()
+            ->and($exactPayment->isSnapTokenExpired())->toBeTrue();
+
+        $this->mock(MidtransSnapClient::class, function ($mock) use ($exactOrder) {
+            $mock->shouldReceive('getSnapToken')
+                ->once()
+                ->withArgs(fn (array $params): bool => $params['transaction_details']['order_id'] === "{$exactOrder->order_number}-2")
+                ->andReturn('fresh-after-exact-expiry');
+        });
+
+        $response = $this->actingAs($user, 'sanctum')
+            ->postJson('/api/payments', ['order_id' => $exactOrder->id]);
+
+        $response->assertStatus(201)
+            ->assertJsonPath('data.snap_token', 'fresh-after-exact-expiry')
+            ->assertJsonPath('data.payment.attempt_number', 2)
+            ->assertJsonPath('data.payment.midtrans_order_id', "{$exactOrder->order_number}-2");
+
+        expect($exactPayment->fresh()->status)->toBe(PaymentStatus::EXPIRED)
+            ->and($exactPayment->fresh()->provider_status)->toBe('pending')
+            ->and(Payment::where('order_id', $exactOrder->id)->count())->toBe(2);
+    } finally {
+        Carbon::setTestNow();
+    }
 });

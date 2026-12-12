@@ -62,6 +62,8 @@ class PaymentWebhookController extends Controller
 
         return match ($outcome) {
             'payment_not_found' => response()->json(['message' => 'Payment not found.'], 404),
+            'order_id_mismatch' => response()->json(['message' => 'Order identity mismatch.'], 422),
+            'reference_mismatch' => response()->json(['message' => 'Transaction reference mismatch.'], 422),
             'amount_mismatch' => response()->json(['message' => 'Gross amount mismatch.'], 422),
             'invalid_status' => response()->json(['message' => 'Unsupported transaction status.'], 422),
             'invalid_currency' => response()->json(['message' => 'Invalid transaction currency.'], 422),

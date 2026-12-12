@@ -41,8 +41,21 @@ class PaymentService
                     ]);
                 }
 
+                $lockedPayments = Payment::where('order_id', $lockedOrder->id)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($lockedPayments->contains(fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED)) {
+                    throw ValidationException::withMessages([
+                        'order_id' => ['Order ini sudah di-refund dan tidak dapat dibayar ulang. Silakan buat pesanan baru.'],
+                    ]);
+                }
+
                 /** @var Payment|null $activePayment */
-                $activePayment = $lockedOrder->activePayment()->lockForUpdate()->first();
+                $activePayment = $lockedPayments
+                    ->sortByDesc('attempt_number')
+                    ->first(fn (Payment $payment): bool => $payment->status->isActive());
 
                 if ($activePayment) {
                     if ($activePayment->status !== PaymentStatus::PENDING) {
@@ -99,9 +112,8 @@ class PaymentService
                 }
 
                 /** @var Payment|null $latestPayment */
-                $latestPayment = $lockedOrder->payments()
-                    ->orderByDesc('attempt_number')
-                    ->lockForUpdate()
+                $latestPayment = $lockedPayments
+                    ->sortByDesc('attempt_number')
                     ->first();
 
                 if ($latestPayment && $latestPayment->isSafeToRetrySnapCreation()) {

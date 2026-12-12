@@ -592,3 +592,85 @@ it('refund pada order processing dan order success menjaga histori fulfillment s
 
     Queue::assertNothingPushed();
 });
+
+it('mengembalikan HTTP 422 pada reference_mismatch dan order_id_mismatch tanpa mengubah status maupun menandai log processed', function () {
+    Queue::fake();
+
+    // Case 1: reference_mismatch via HTTP webhook endpoint
+    [$refOrder, $refPayment] = createOrderWithPendingPayment('ORD-HTTP-REF-MM', 25000);
+    $refPayment->update(['midtrans_transaction_id' => 'tx-original-001']);
+
+    $refPayload = buildWebhookPayload('ORD-HTTP-REF-MM', '25000.00', 'settlement');
+    $refPayload['transaction_id'] = 'tx-mismatched-999';
+
+    $this->postJson('/api/webhooks/payment', $refPayload)
+        ->assertStatus(422)
+        ->assertJsonPath('message', 'Transaction reference mismatch.');
+
+    expect($refPayment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($refOrder->fresh()->status)->toBe('pending')
+        ->and(PaymentWebhookLog::latest('id')->first()->processed)->toBeFalse();
+
+    // Case 2: order_id_mismatch via HTTP webhook endpoint when payment-order relation changes before lock
+    [$relOrder, $relPayment] = createOrderWithPendingPayment('ORD-HTTP-ORD-MM', 25000);
+    $relPayload = buildWebhookPayload('ORD-HTTP-ORD-MM', '25000.00', 'settlement');
+
+    $baselineTxLevel = DB::transactionLevel();
+    $mutated = false;
+
+    DB::listen(function ($query) use ($baselineTxLevel, $relPayment, &$mutated): void {
+        if ($mutated || $query->connection->transactionLevel() <= $baselineTxLevel) {
+            return;
+        }
+
+        $sql = strtolower($query->sql);
+        if (str_starts_with(ltrim($sql), 'select ') && (str_contains($sql, 'from "orders"') || str_contains($sql, 'from orders'))) {
+            $mutated = true;
+            DB::table('payments')
+                ->where('id', $relPayment->id)
+                ->update(['midtrans_order_id' => 'ORD-HTTP-ORD-MUTATED']);
+        }
+    });
+
+    $this->postJson('/api/webhooks/payment', $relPayload)
+        ->assertStatus(422)
+        ->assertJsonPath('message', 'Order identity mismatch.');
+
+    expect($mutated)->toBeTrue()
+        ->and($relPayment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($relOrder->fresh()->status)->toBe('pending')
+        ->and(PaymentWebhookLog::latest('id')->first()->processed)->toBeFalse();
+
+    Queue::assertNothingPushed();
+});
+
+it('tetap mengembalikan HTTP 200 untuk duplicate, invalid_transition, late_settlement_requires_review, dan refund_requires_review', function () {
+    Queue::fake();
+
+    // 1. duplicate
+    [$dupOrder, $dupPayment] = createOrderWithPendingPayment('ORD-HTTP-200-DUP', 20000);
+    $dupOrder->update(['status' => 'paid']);
+    $dupPayment->update(['status' => PaymentStatus::PAID, 'provider_status' => 'settlement']);
+    $this->postJson('/api/webhooks/payment', buildWebhookPayload('ORD-HTTP-200-DUP', '20000.00', 'settlement'))
+        ->assertStatus(200);
+
+    // 2. invalid_transition (late pending on PAID payment)
+    $this->postJson('/api/webhooks/payment', buildWebhookPayload('ORD-HTTP-200-DUP', '20000.00', 'pending'))
+        ->assertStatus(200);
+
+    // 3. late_settlement_requires_review (settlement on EXPIRED payment)
+    [$lateOrder, $latePayment] = createOrderWithPendingPayment('ORD-HTTP-200-LATE', 20000);
+    $lateOrder->update(['status' => 'expired']);
+    $latePayment->update(['status' => PaymentStatus::EXPIRED, 'provider_status' => 'expire']);
+    $this->postJson('/api/webhooks/payment', buildWebhookPayload('ORD-HTTP-200-LATE', '20000.00', 'settlement'))
+        ->assertStatus(200);
+
+    // 4. refund_requires_review (refund on processing order)
+    [$revOrder, $revPayment] = createOrderWithPendingPayment('ORD-HTTP-200-REV', 20000);
+    $revOrder->update(['status' => 'processing']);
+    $revPayment->update(['status' => PaymentStatus::PAID, 'provider_status' => 'settlement']);
+    $this->postJson('/api/webhooks/payment', buildWebhookPayload('ORD-HTTP-200-REV', '20000.00', 'refund'))
+        ->assertStatus(200);
+
+    Queue::assertNothingPushed();
+});

@@ -55,7 +55,7 @@ class Payment extends Model
         return $this->status === PaymentStatus::PENDING
             && filled($this->snap_token)
             && $this->snap_expires_at !== null
-            && $this->snap_expires_at->isPast();
+            && $this->snap_expires_at->lte(now());
     }
 
     public function isSnapRequestInFlight(int $timeoutSeconds = 60): bool

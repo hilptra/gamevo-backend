@@ -337,3 +337,72 @@ it('menolak manipulasi order_id negatif, non-numeric, atau tidak ditemukan denga
         ->assertStatus(422)
         ->assertJsonValidationErrors('order_id');
 });
+
+it('menolak pembuatan payment baru pada order berstatus failed atau pending yang memiliki riwayat payment REFUNDED', function (string $orderStatus) {
+    $user = User::factory()->create();
+    $order = createPendingOrder($user, 45000);
+    $order->update(['status' => $orderStatus]);
+
+    $refundedPayment = Payment::create([
+        'order_id' => $order->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $order->order_number,
+        'snap_token' => 'refunded-snap-token',
+        'amount' => $order->price_snapshot,
+        'status' => PaymentStatus::REFUNDED,
+        'provider_status' => 'refund',
+        'paid_at' => now()->subHour(),
+    ]);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldNotReceive('getSnapToken');
+    });
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $order->id])
+        ->assertStatus(422)
+        ->assertJsonPath(
+            'errors.order_id.0',
+            'Order ini sudah di-refund dan tidak dapat dibayar ulang. Silakan buat pesanan baru.'
+        );
+
+    expect(Payment::where('order_id', $order->id)->count())->toBe(1)
+        ->and($refundedPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($order->fresh()->status)->toBe($orderStatus);
+})->with([
+    'failed order after refund' => ['failed'],
+    'pending order with refunded payment' => ['pending'],
+]);
+
+it('tetap mengizinkan retry pembayaran untuk order failed yang tidak memiliki riwayat payment REFUNDED', function () {
+    $user = User::factory()->create();
+    $order = createPendingOrder($user, 45000);
+    $order->update(['status' => 'failed']);
+
+    $failedPayment = Payment::create([
+        'order_id' => $order->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $order->order_number,
+        'snap_token' => 'consumed-token-1',
+        'amount' => $order->price_snapshot,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'deny',
+    ]);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($order) {
+        $mock->shouldReceive('getSnapToken')
+            ->once()
+            ->withArgs(fn (array $params): bool => $params['transaction_details']['order_id'] === "{$order->order_number}-2")
+            ->andReturn('retry-non-refunded-token');
+    });
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $order->id])
+        ->assertStatus(201)
+        ->assertJsonPath('data.snap_token', 'retry-non-refunded-token')
+        ->assertJsonPath('data.payment.attempt_number', 2);
+
+    expect(Payment::where('order_id', $order->id)->count())->toBe(2)
+        ->and($failedPayment->fresh()->status)->toBe(PaymentStatus::FAILED)
+        ->and($order->fresh()->status)->toBe('pending');
+});
