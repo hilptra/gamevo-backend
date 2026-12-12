@@ -12,10 +12,17 @@ class MidtransSnapClient
 {
     public function getSnapToken(array $params): string
     {
-        return $this->withSdkConfig(
+        $token = $this->withSdkConfig(
             fn (): string => $this->createRawSnapToken($params),
             enableSnapSecurityFlags: true,
         );
+
+        $normalizedToken = trim($token);
+        if ($normalizedToken === '') {
+            throw new PaymentGatewayException('Respons Snap Token dari Midtrans kosong atau tidak valid.');
+        }
+
+        return $normalizedToken;
     }
 
     /**

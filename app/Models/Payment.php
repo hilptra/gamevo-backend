@@ -84,4 +84,14 @@ class Payment extends Model
 
         return false;
     }
+
+    public function isSafeToRetrySnapCreation(): bool
+    {
+        return $this->status === PaymentStatus::FAILED
+            && $this->provider_status === 'gateway_error'
+            && blank($this->snap_token)
+            && blank($this->midtrans_transaction_id)
+            && blank($this->payment_method)
+            && $this->paid_at === null;
+    }
 }
