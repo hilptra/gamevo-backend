@@ -42,4 +42,8 @@ return [
         'is_production' => env('MIDTRANS_IS_PRODUCTION', false),
     ],
 
+    'topup' => [
+        'mock_mode' => env('TOPUP_MOCK_MODE', 'always_success'),
+    ],
+
 ];

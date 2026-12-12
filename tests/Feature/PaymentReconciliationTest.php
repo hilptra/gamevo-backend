@@ -1,0 +1,477 @@
+<?php
+
+use App\Enums\PaymentStatus;
+use App\Exceptions\PaymentGatewayException;
+use App\Exceptions\PaymentTransactionNotFoundException;
+use App\Jobs\ProcessTopUp;
+use App\Models\Game;
+use App\Models\Order;
+use App\Models\Payment;
+use App\Models\Product;
+use App\Models\TopUpTransaction;
+use App\Models\User;
+use App\Services\Midtrans\MidtransSnapClient;
+use App\Services\PaymentReconciliationService;
+use App\Services\TopUp\TopUpProviderInterface;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Queue;
+use Midtrans\Config;
+
+function createReconciliationFixture(
+    string $orderNumber = 'ORD-RECON-001',
+    float $amount = 38000,
+    string $orderStatus = 'pending',
+    PaymentStatus $paymentStatus = PaymentStatus::PENDING
+): array {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => $amount]);
+
+    $order = Order::create([
+        'order_number' => $orderNumber,
+        'user_id' => $user->id,
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $amount,
+        'status' => $orderStatus,
+    ]);
+
+    $payment = Payment::create([
+        'order_id' => $order->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $orderNumber,
+        'amount' => $amount,
+        'status' => $paymentStatus,
+        'provider_status' => 'pending',
+    ]);
+
+    return [$order, $payment];
+}
+
+function buildMidtransStatusResponse(
+    string $orderId,
+    string $grossAmount = '38000.00',
+    string $transactionStatus = 'settlement',
+    ?string $fraudStatus = 'accept',
+    string $currency = 'IDR',
+    string $transactionId = 'midtrans-tx-001'
+): array {
+    $payload = [
+        'status_code' => '200',
+        'order_id' => $orderId,
+        'gross_amount' => $grossAmount,
+        'currency' => $currency,
+        'transaction_status' => $transactionStatus,
+        'transaction_id' => $transactionId,
+        'payment_type' => 'qris',
+    ];
+
+    if ($fraudStatus !== null) {
+        $payload['fraud_status'] = $fraudStatus;
+    }
+
+    return $payload;
+}
+
+it('merekonsiliasi pembayaran settlement menjadi paid dan dispatch ProcessTopUp setelah commit', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-20261212-HMYNOU', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-20261212-HMYNOU')
+            ->andReturn(buildMidtransStatusResponse('ORD-20261212-HMYNOU', '38000.00', 'settlement'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertSuccessful();
+
+    $freshPayment = $payment->fresh();
+    $freshOrder = $order->fresh();
+
+    expect($freshPayment->status)->toBe(PaymentStatus::PAID)
+        ->and($freshPayment->provider_status)->toBe('settlement')
+        ->and($freshPayment->midtrans_transaction_id)->toBe('midtrans-tx-001')
+        ->and($freshPayment->payment_method)->toBe('qris')
+        ->and($freshPayment->paid_at)->not->toBeNull()
+        ->and($freshOrder->status)->toBe('paid');
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
+    Queue::assertPushed(ProcessTopUp::class, fn (ProcessTopUp $job): bool => $job->afterCommit === true);
+});
+
+it('menjaga status pending ketika Midtrans Status API masih mengembalikan pending', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-PEND', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-RECON-PEND')
+            ->andReturn(buildMidtransStatusResponse('ORD-RECON-PEND', '38000.00', 'pending', null));
+    });
+
+    $this->artisan('payments:reconcile', ['--order' => 'ORD-RECON-PEND'])
+        ->assertSuccessful();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('memetakan status expire, cancel, dan deny sesuai state machine tanpa memicu fulfillment', function (
+    string $midtransStatus,
+    PaymentStatus $expectedPaymentStatus,
+    string $expectedOrderStatus
+) {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture("ORD-{$midtransStatus}", 20000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($payment, $midtransStatus) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with($payment->midtrans_order_id)
+            ->andReturn(buildMidtransStatusResponse($payment->midtrans_order_id, '20000.00', $midtransStatus, null));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertSuccessful();
+
+    expect($payment->fresh()->status)->toBe($expectedPaymentStatus)
+        ->and($order->fresh()->status)->toBe($expectedOrderStatus);
+
+    Queue::assertNothingPushed();
+})->with([
+    'expire' => ['expire', PaymentStatus::EXPIRED, 'expired'],
+    'cancel' => ['cancel', PaymentStatus::CANCELLED, 'failed'],
+    'deny' => ['deny', PaymentStatus::FAILED, 'failed'],
+]);
+
+it('menangani HTTP 404 dari Midtrans sebagai belum ditemukan tanpa mengubah status lokal', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-404', 20000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-RECON-404')
+            ->andThrow(new PaymentTransactionNotFoundException('Transaksi belum ditemukan di Midtrans.', 404));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertFailed();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('menangani timeout dan gateway error dengan aman tanpa mengubah status lokal', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-TIMEOUT', 20000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-RECON-TIMEOUT')
+            ->andThrow(new PaymentGatewayException('Timeout atau gangguan jaringan saat menghubungi Midtrans Status API.'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertFailed();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('menolak hasil rekonsiliasi jika nominal gross_amount tidak sesuai', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-AMT', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->andReturn(buildMidtransStatusResponse('ORD-RECON-AMT', '10000.00', 'settlement'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertFailed();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('menolak hasil rekonsiliasi jika currency bukan IDR', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-CUR', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->andReturn(buildMidtransStatusResponse('ORD-RECON-CUR', '38000.00', 'settlement', 'accept', 'USD'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertFailed();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('menolak hasil rekonsiliasi jika order_id dari Midtrans tidak cocok dengan payment lokal', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-LOCAL', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-RECON-LOCAL')
+            ->andReturn(buildMidtransStatusResponse('ORD-OTHER-999', '38000.00', 'settlement'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertFailed();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('memetakan capture dengan fraud_status challenge menjadi challenged tanpa memicu fulfillment', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-CHAL', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->andReturn(buildMidtransStatusResponse('ORD-RECON-CHAL', '38000.00', 'capture', 'challenge'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertSuccessful();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::CHALLENGED)
+        ->and($payment->fresh()->fraud_status)->toBe('challenge')
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('rekonsiliasi berulang bersifat idempotent dan tidak dispatch job ganda', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-IDEMP', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-RECON-IDEMP')
+            ->andReturn(buildMidtransStatusResponse('ORD-RECON-IDEMP', '38000.00', 'settlement'));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertSuccessful();
+
+    $firstPaidAt = $payment->fresh()->paid_at;
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertSuccessful();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($payment->fresh()->paid_at->toDateTimeString())->toBe($firstPaidAt->toDateTimeString())
+        ->and($order->fresh()->status)->toBe('paid');
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
+    Queue::assertPushed(ProcessTopUp::class, fn (ProcessTopUp $job): bool => $job->afterCommit === true);
+});
+
+it('webhook dan rekonsiliasi yang datang bergantian tetap aman dan hanya dispatch ProcessTopUp sekali', function () {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-RACE', 38000);
+
+    $serverKey = (string) config('services.midtrans.server_key');
+    $statusCode = '200';
+    $grossAmount = '38000.00';
+    $signature = hash('sha512', 'ORD-RECON-RACE'.$statusCode.$grossAmount.$serverKey);
+
+    $this->postJson('/api/webhooks/payment', [
+        'order_id' => 'ORD-RECON-RACE',
+        'status_code' => $statusCode,
+        'gross_amount' => $grossAmount,
+        'transaction_status' => 'settlement',
+        'transaction_id' => 'tx-race-1',
+        'payment_type' => 'bank_transfer',
+        'signature_key' => $signature,
+    ])->assertStatus(200);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')->never();
+    });
+
+    $this->artisan('payments:reconcile', ['--order' => 'ORD-RECON-RACE'])
+        ->assertSuccessful();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe('paid');
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
+    Queue::assertPushed(ProcessTopUp::class, fn (ProcessTopUp $job): bool => $job->afterCommit === true);
+});
+
+it('menangani late settlement secara aman tanpa mengubah order expired atau memicu fulfillment otomatis', function () {
+    Queue::fake();
+
+    [$terminalOrder, $terminalPayment] = createReconciliationFixture(
+        'ORD-LATE-TERM',
+        38000,
+        'expired',
+        PaymentStatus::EXPIRED
+    );
+
+    [$nonPendingOrder, $pendingPayment] = createReconciliationFixture(
+        'ORD-LATE-ORD',
+        38000,
+        'expired',
+        PaymentStatus::PENDING
+    );
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-LATE-TERM')
+            ->andReturn(buildMidtransStatusResponse('ORD-LATE-TERM', '38000.00', 'settlement'));
+
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with('ORD-LATE-ORD')
+            ->andReturn(buildMidtransStatusResponse('ORD-LATE-ORD', '38000.00', 'settlement'));
+    });
+
+    $service = app(PaymentReconciliationService::class);
+
+    $terminalResult = $service->reconcile(paymentId: $terminalPayment->id);
+    expect($terminalResult['outcome'])->toBe('late_settlement_requires_review')
+        ->and($terminalPayment->fresh()->status)->toBe(PaymentStatus::EXPIRED)
+        ->and($terminalOrder->fresh()->status)->toBe('expired');
+
+    $nonPendingResult = $service->reconcile(paymentId: $pendingPayment->id);
+    expect($nonPendingResult['outcome'])->toBe('late_settlement_requires_review')
+        ->and($pendingPayment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($nonPendingOrder->fresh()->status)->toBe('expired');
+
+    Queue::assertNothingPushed();
+});
+
+it('tidak mendispatch ProcessTopUp apabila transaksi database di-rollback', function () {
+    [$order, $payment] = createReconciliationFixture('ORD-RECON-ROLLBACK', 38000);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->andReturn(buildMidtransStatusResponse('ORD-RECON-ROLLBACK', '38000.00', 'settlement'));
+    });
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) {
+        $mock->shouldReceive('process')->never();
+    });
+
+    $transactionsManager = app('db.transactions');
+    $committedBefore = $transactionsManager->getCommittedTransactions()->count();
+
+    DB::beginTransaction();
+    app(PaymentReconciliationService::class)->reconcile(paymentId: $payment->id);
+
+    // Inner transaction committed; afterCommit callback is staged and must not execute yet.
+    expect($transactionsManager->getCommittedTransactions()->count())->toBe($committedBefore + 1)
+        ->and(TopUpTransaction::count())->toBe(0);
+
+    DB::rollBack();
+
+    // Rolling back the outer transaction discards the staged afterCommit callback and prevents execution.
+    expect($transactionsManager->getCommittedTransactions()->count())->toBe($committedBefore)
+        ->and(TopUpTransaction::count())->toBe(0)
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending');
+});
+
+it('memvalidasi opsi identifier pada Artisan command payments:reconcile', function () {
+    [$orderA, $paymentA] = createReconciliationFixture('ORD-CMD-A', 20000);
+    [$orderB, $paymentB] = createReconciliationFixture('ORD-CMD-B', 20000);
+
+    $this->artisan('payments:reconcile')
+        ->assertFailed();
+
+    $this->artisan('payments:reconcile', ['--payment' => 'abc'])
+        ->assertFailed();
+
+    $this->artisan('payments:reconcile', ['--payment' => '0'])
+        ->assertFailed();
+
+    $this->artisan('payments:reconcile', ['--order' => '   '])
+        ->assertFailed();
+
+    $this->artisan('payments:reconcile', [
+        '--payment' => (string) $paymentA->id,
+        '--order' => $paymentB->midtrans_order_id,
+    ])->assertFailed();
+});
+
+it('MidtransSnapClient menormalisasi stdClass, mendeteksi 404, dan merestorasi Config SDK', function () {
+    config([
+        'services.midtrans.server_key' => 'SB-Mid-server-test-key',
+        'services.midtrans.is_production' => false,
+    ]);
+
+    Config::$curlOptions = [CURLOPT_SSL_VERIFYPEER => true];
+
+    $client = new class extends MidtransSnapClient
+    {
+        public mixed $stubResult = null;
+
+        public ?\Throwable $stubException = null;
+
+        protected function fetchRawTransactionStatus(string $midtransOrderId): mixed
+        {
+            if ($this->stubException !== null) {
+                throw $this->stubException;
+            }
+
+            return $this->stubResult;
+        }
+    };
+
+    $client->stubResult = (object) [
+        'status_code' => '200',
+        'order_id' => 'ORD-SDK-001',
+        'gross_amount' => '38000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'settlement',
+    ];
+
+    $normalized = $client->getTransactionStatus('ORD-SDK-001');
+
+    expect($normalized)->toBeArray()
+        ->and($normalized['order_id'])->toBe('ORD-SDK-001')
+        ->and($normalized['transaction_status'])->toBe('settlement')
+        ->and(Config::$curlOptions)->toBe([CURLOPT_SSL_VERIFYPEER => true]);
+
+    $client->stubException = new \Exception(
+        'Midtrans API is returning API error. HTTP status code: 404 API response: {"status_code":"404"}',
+        404
+    );
+
+    expect(fn () => $client->getTransactionStatus('ORD-SDK-404'))
+        ->toThrow(PaymentTransactionNotFoundException::class);
+
+    expect(Config::$curlOptions)->toBe([CURLOPT_SSL_VERIFYPEER => true]);
+});

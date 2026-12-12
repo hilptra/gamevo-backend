@@ -3,22 +3,46 @@
 namespace App\Services\TopUp;
 
 use App\Models\Order;
+use Illuminate\Support\Facades\Log;
 
 class MockTopUpProvider implements TopUpProviderInterface
 {
+    public const MODE_ALWAYS_SUCCESS = 'always_success';
+
+    public const MODE_ALWAYS_PENDING = 'always_pending';
+
+    public const MODE_ALWAYS_FAILED = 'always_failed';
+
+    public const MODE_RANDOM = 'random';
+
+    /**
+     * @var array<int, string>
+     */
+    private const SUPPORTED_MODES = [
+        self::MODE_ALWAYS_SUCCESS,
+        self::MODE_ALWAYS_PENDING,
+        self::MODE_ALWAYS_FAILED,
+        self::MODE_RANDOM,
+    ];
+
+    public function __construct(
+        private readonly ?string $mode = null,
+    ) {}
+
     public function process(Order $order): array
     {
         // Simulasi delay seolah-olah manggil API provider asli
         sleep(1);
 
-        $outcomes = ['success', 'success', 'success', 'pending', 'failed'];
-        $result = $outcomes[array_rand($outcomes)];
+        $mode = $this->resolveMode();
+        $result = $this->resolveOutcome($mode);
 
         return [
             'status' => $result,
-            'provider_reference_id' => 'MOCK-' . strtoupper(uniqid()),
+            'provider_reference_id' => 'MOCK-'.strtoupper(uniqid()),
             'response_payload' => [
                 'provider' => 'mock',
+                'mode' => $mode,
                 'processed_at' => now()->toIso8601String(),
                 'message' => match ($result) {
                     'success' => 'Top up berhasil diproses.',
@@ -27,5 +51,55 @@ class MockTopUpProvider implements TopUpProviderInterface
                 },
             ],
         ];
+    }
+
+    public function resolveMode(): string
+    {
+        $configuredMode = $this->mode ?? config('services.topup.mock_mode');
+
+        if ($configuredMode === null) {
+            return self::MODE_ALWAYS_SUCCESS;
+        }
+
+        if (! is_string($configuredMode)) {
+            Log::warning('Invalid TOPUP_MOCK_MODE type configured; falling back to always_success.', [
+                'configured_type' => get_debug_type($configuredMode),
+            ]);
+
+            return self::MODE_ALWAYS_SUCCESS;
+        }
+
+        $normalizedMode = strtolower(trim($configuredMode));
+
+        if ($normalizedMode === '') {
+            return self::MODE_ALWAYS_SUCCESS;
+        }
+
+        if (! in_array($normalizedMode, self::SUPPORTED_MODES, true)) {
+            Log::warning('Unknown TOPUP_MOCK_MODE configured; falling back to always_success.', [
+                'configured_mode' => $configuredMode,
+            ]);
+
+            return self::MODE_ALWAYS_SUCCESS;
+        }
+
+        return $normalizedMode;
+    }
+
+    private function resolveOutcome(string $mode): string
+    {
+        return match ($mode) {
+            self::MODE_ALWAYS_SUCCESS => 'success',
+            self::MODE_ALWAYS_PENDING => 'pending',
+            self::MODE_ALWAYS_FAILED => 'failed',
+            self::MODE_RANDOM => $this->resolveRandomOutcome(),
+        };
+    }
+
+    private function resolveRandomOutcome(): string
+    {
+        $outcomes = ['success', 'success', 'success', 'pending', 'failed'];
+
+        return $outcomes[array_rand($outcomes)];
     }
 }

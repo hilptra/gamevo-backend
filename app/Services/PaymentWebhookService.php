@@ -48,23 +48,103 @@ class PaymentWebhookService
     /**
      * Process a verified Midtrans webhook notification idempotently.
      *
-     * @return string Outcome key: processed|duplicate|payment_not_found|amount_mismatch|invalid_status|invalid_transition
+     * @return string Outcome key: processed|duplicate|payment_not_found|amount_mismatch|invalid_status|invalid_transition|late_settlement_requires_review|order_id_mismatch|invalid_currency|reference_mismatch
      */
     public function process(array $payload, PaymentWebhookLog $log): string
     {
-        return DB::transaction(function () use ($payload, $log): string {
+        $result = $this->applyStatusPayload($payload, $log, false);
+
+        return $result['outcome'];
+    }
+
+    /**
+     * Shared atomic and idempotent processor for Midtrans status payloads (webhook or Get Status API).
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array{
+     *     outcome: string,
+     *     payment_id: int|null,
+     *     order_id: int|null,
+     *     order_number: string|null,
+     *     midtrans_order_id: string|null,
+     *     previous_payment_status: string|null,
+     *     final_payment_status: string|null,
+     *     previous_order_status: string|null,
+     *     final_order_status: string|null,
+     *     provider_status: string|null,
+     *     reason: string|null
+     * }
+     */
+    public function applyStatusPayload(
+        array $payload,
+        ?PaymentWebhookLog $log = null,
+        bool $requireIdrCurrency = false,
+        ?string $expectedMidtransOrderId = null
+    ): array {
+        $midtransOrderId = isset($payload['order_id']) && is_scalar($payload['order_id'])
+            ? trim((string) $payload['order_id'])
+            : '';
+
+        if ($midtransOrderId === '') {
+            return $this->buildResult(
+                outcome: 'order_id_mismatch',
+                reason: 'Order ID pada respons Midtrans tidak tersedia atau tidak valid.'
+            );
+        }
+
+        if ($expectedMidtransOrderId !== null && $midtransOrderId !== $expectedMidtransOrderId) {
+            Log::warning('Midtrans status order_id mismatch', [
+                'expected_midtrans_order_id' => $expectedMidtransOrderId,
+                'received_midtrans_order_id' => $midtransOrderId,
+            ]);
+
+            return $this->buildResult(
+                outcome: 'order_id_mismatch',
+                midtransOrderId: $midtransOrderId,
+                reason: 'Order ID pada respons Midtrans tidak sesuai dengan payment lokal.'
+            );
+        }
+
+        $hasCurrency = array_key_exists('currency', $payload)
+            && $payload['currency'] !== null
+            && (! is_scalar($payload['currency']) || trim((string) $payload['currency']) !== '');
+
+        if ($requireIdrCurrency || $hasCurrency) {
+            $currency = isset($payload['currency']) && is_scalar($payload['currency'])
+                ? strtoupper(trim((string) $payload['currency']))
+                : '';
+
+            if ($currency !== 'IDR') {
+                Log::warning('Midtrans status currency is not IDR', [
+                    'midtrans_order_id' => $midtransOrderId,
+                    'currency' => is_scalar($payload['currency'] ?? null) ? (string) $payload['currency'] : null,
+                ]);
+
+                return $this->buildResult(
+                    outcome: 'invalid_currency',
+                    midtransOrderId: $midtransOrderId,
+                    reason: 'Currency transaksi bukan IDR.'
+                );
+            }
+        }
+
+        return DB::transaction(function () use ($payload, $log, $midtransOrderId): array {
             /** @var Payment|null $payment */
-            $payment = Payment::where('midtrans_order_id', (string) $payload['order_id'])
+            $payment = Payment::where('midtrans_order_id', $midtransOrderId)
                 ->lockForUpdate()
                 ->first();
 
             if (! $payment) {
                 Log::warning('Midtrans webhook received for unknown payment', [
-                    'midtrans_order_id' => $payload['order_id'],
-                    'webhook_log_id' => $log->id,
+                    'midtrans_order_id' => $midtransOrderId,
+                    'webhook_log_id' => $log?->id,
                 ]);
 
-                return 'payment_not_found';
+                return $this->buildResult(
+                    outcome: 'payment_not_found',
+                    midtransOrderId: $midtransOrderId,
+                    reason: 'Payment tidak ditemukan di database lokal.'
+                );
             }
 
             /** @var Order $order */
@@ -72,19 +152,37 @@ class PaymentWebhookService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            if (! $this->amountsMatch((string) $payload['gross_amount'], (string) $payment->amount)) {
+            $previousPaymentStatus = $payment->status->value;
+            $previousOrderStatus = $order->status;
+
+            $receivedAmount = isset($payload['gross_amount']) && is_scalar($payload['gross_amount'])
+                ? (string) $payload['gross_amount']
+                : '';
+
+            if ($receivedAmount === '' || ! $this->amountsMatch($receivedAmount, (string) $payment->amount)) {
                 Log::warning('Midtrans webhook gross_amount mismatch', [
                     'payment_id' => $payment->id,
                     'expected_amount' => $payment->amount,
-                    'received_amount' => $payload['gross_amount'],
-                    'webhook_log_id' => $log->id,
+                    'received_amount' => $receivedAmount,
+                    'webhook_log_id' => $log?->id,
                 ]);
 
-                return 'amount_mismatch';
+                return $this->buildResult(
+                    outcome: 'amount_mismatch',
+                    payment: $payment,
+                    order: $order,
+                    previousPaymentStatus: $previousPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    reason: 'Nominal gross_amount tidak sesuai dengan nominal payment lokal.'
+                );
             }
 
-            $transactionStatus = (string) $payload['transaction_status'];
-            $fraudStatus = isset($payload['fraud_status']) ? (string) $payload['fraud_status'] : null;
+            $transactionStatus = isset($payload['transaction_status']) && is_scalar($payload['transaction_status'])
+                ? trim((string) $payload['transaction_status'])
+                : '';
+            $fraudStatus = isset($payload['fraud_status']) && is_scalar($payload['fraud_status']) && trim((string) $payload['fraud_status']) !== ''
+                ? trim((string) $payload['fraud_status'])
+                : null;
 
             $targetStatus = PaymentStatus::fromMidtrans($transactionStatus, $fraudStatus);
             if ($targetStatus === null) {
@@ -92,29 +190,91 @@ class PaymentWebhookService
                     'payment_id' => $payment->id,
                     'transaction_status' => $transactionStatus,
                     'fraud_status' => $fraudStatus,
-                    'webhook_log_id' => $log->id,
+                    'webhook_log_id' => $log?->id,
                 ]);
 
-                return 'invalid_status';
+                return $this->buildResult(
+                    outcome: 'invalid_status',
+                    payment: $payment,
+                    order: $order,
+                    previousPaymentStatus: $previousPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    providerStatus: $transactionStatus !== '' ? $transactionStatus : null,
+                    reason: 'Status transaksi atau fraud_status Midtrans tidak dikenali.'
+                );
             }
 
-            if ($payment->status === $targetStatus) {
-                $log->update(['processed' => true, 'processed_at' => now()]);
+            $incomingTransactionId = isset($payload['transaction_id']) && is_scalar($payload['transaction_id']) && trim((string) $payload['transaction_id']) !== ''
+                ? trim((string) $payload['transaction_id'])
+                : null;
 
-                return 'duplicate';
+            if (
+                $payment->midtrans_transaction_id !== null
+                && $incomingTransactionId !== null
+                && $payment->midtrans_transaction_id !== $incomingTransactionId
+            ) {
+                Log::warning('Midtrans transaction_id mismatch', [
+                    'payment_id' => $payment->id,
+                    'expected_transaction_id' => $payment->midtrans_transaction_id,
+                    'received_transaction_id' => $incomingTransactionId,
+                    'webhook_log_id' => $log?->id,
+                ]);
+
+                return $this->buildResult(
+                    outcome: 'reference_mismatch',
+                    payment: $payment,
+                    order: $order,
+                    previousPaymentStatus: $previousPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    providerStatus: $transactionStatus,
+                    reason: 'Referensi transaction_id Midtrans tidak sesuai dengan catatan payment lokal.'
+                );
+            }
+
+            $incomingPaymentType = isset($payload['payment_type']) && is_scalar($payload['payment_type']) && trim((string) $payload['payment_type']) !== ''
+                ? trim((string) $payload['payment_type'])
+                : null;
+
+            if ($payment->status === $targetStatus) {
+                $this->markWebhookLogProcessed($log);
+
+                return $this->buildResult(
+                    outcome: 'duplicate',
+                    payment: $payment,
+                    order: $order,
+                    previousPaymentStatus: $previousPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    providerStatus: $transactionStatus,
+                    reason: $targetStatus === PaymentStatus::PENDING
+                        ? 'Pembayaran masih berstatus pending di Midtrans.'
+                        : 'Status pembayaran sudah sinkron (idempotent).'
+                );
             }
 
             if (! $payment->status->canTransitionTo($targetStatus)) {
+                $isLateSettlement = $targetStatus === PaymentStatus::PAID && $payment->status->isTerminal();
+
                 Log::info('Midtrans webhook transition ignored', [
                     'payment_id' => $payment->id,
                     'current_status' => $payment->status->value,
                     'target_status' => $targetStatus->value,
-                    'webhook_log_id' => $log->id,
+                    'late_settlement' => $isLateSettlement,
+                    'webhook_log_id' => $log?->id,
                 ]);
 
-                $log->update(['processed' => true, 'processed_at' => now()]);
+                $this->markWebhookLogProcessed($log);
 
-                return 'invalid_transition';
+                return $this->buildResult(
+                    outcome: $isLateSettlement ? 'late_settlement_requires_review' : 'invalid_transition',
+                    payment: $payment,
+                    order: $order,
+                    previousPaymentStatus: $previousPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    providerStatus: $transactionStatus,
+                    reason: $isLateSettlement
+                        ? 'Late settlement pada payment berstatus terminal membutuhkan penanganan manual.'
+                        : 'Transisi status tidak diizinkan oleh state machine.'
+                );
             }
 
             $wasPaid = $payment->status === PaymentStatus::PAID;
@@ -123,26 +283,96 @@ class PaymentWebhookService
                 'status' => $targetStatus,
                 'provider_status' => $transactionStatus,
                 'fraud_status' => $fraudStatus,
-                'midtrans_transaction_id' => $payload['transaction_id'] ?? $payment->midtrans_transaction_id,
-                'payment_method' => $payload['payment_type'] ?? $payment->payment_method,
+                'midtrans_transaction_id' => $incomingTransactionId ?? $payment->midtrans_transaction_id,
+                'payment_method' => $incomingPaymentType ?? $payment->payment_method,
                 'paid_at' => $targetStatus === PaymentStatus::PAID
                     ? ($payment->paid_at ?? now())
                     : $payment->paid_at,
             ]);
 
-            if ($targetStatus === PaymentStatus::PAID && ! $wasPaid && $order->status === 'pending') {
-                $order->update(['status' => 'paid']);
-                ProcessTopUp::dispatch($order)->afterCommit();
+            $outcome = 'processed';
+            $reason = 'Status pembayaran berhasil diperbarui.';
+
+            if ($targetStatus === PaymentStatus::PAID && ! $wasPaid) {
+                if ($order->status === 'pending') {
+                    $order->update(['status' => 'paid']);
+                    ProcessTopUp::dispatch($order)->afterCommit();
+                } elseif (! in_array($order->status, ['paid', 'processing', 'success'], true)) {
+                    Log::warning('Late settlement detected on non-pending order; manual handling required', [
+                        'payment_id' => $payment->id,
+                        'order_id' => $order->id,
+                        'order_status' => $order->status,
+                        'webhook_log_id' => $log?->id,
+                    ]);
+
+                    $outcome = 'late_settlement_requires_review';
+                    $reason = 'Payment tercatat paid, tetapi order sudah berstatus non-pending dan membutuhkan penanganan manual.';
+                }
             } elseif ($targetStatus === PaymentStatus::EXPIRED && $order->status === 'pending') {
                 $order->update(['status' => 'expired']);
             } elseif (in_array($targetStatus, [PaymentStatus::FAILED, PaymentStatus::CANCELLED], true) && $order->status === 'pending') {
                 $order->update(['status' => 'failed']);
             }
 
-            $log->update(['processed' => true, 'processed_at' => now()]);
+            $this->markWebhookLogProcessed($log);
 
-            return 'processed';
+            return $this->buildResult(
+                outcome: $outcome,
+                payment: $payment->fresh(),
+                order: $order->fresh(),
+                previousPaymentStatus: $previousPaymentStatus,
+                previousOrderStatus: $previousOrderStatus,
+                providerStatus: $transactionStatus,
+                reason: $reason
+            );
         });
+    }
+
+    private function markWebhookLogProcessed(?PaymentWebhookLog $log): void
+    {
+        if ($log !== null) {
+            $log->update(['processed' => true, 'processed_at' => now()]);
+        }
+    }
+
+    /**
+     * @return array{
+     *     outcome: string,
+     *     payment_id: int|null,
+     *     order_id: int|null,
+     *     order_number: string|null,
+     *     midtrans_order_id: string|null,
+     *     previous_payment_status: string|null,
+     *     final_payment_status: string|null,
+     *     previous_order_status: string|null,
+     *     final_order_status: string|null,
+     *     provider_status: string|null,
+     *     reason: string|null
+     * }
+     */
+    private function buildResult(
+        string $outcome,
+        ?Payment $payment = null,
+        ?Order $order = null,
+        ?string $midtransOrderId = null,
+        ?string $previousPaymentStatus = null,
+        ?string $previousOrderStatus = null,
+        ?string $providerStatus = null,
+        ?string $reason = null
+    ): array {
+        return [
+            'outcome' => $outcome,
+            'payment_id' => $payment?->id,
+            'order_id' => $order?->id ?? $payment?->order_id,
+            'order_number' => $order?->order_number,
+            'midtrans_order_id' => $payment?->midtrans_order_id ?? $midtransOrderId,
+            'previous_payment_status' => $previousPaymentStatus ?? $payment?->status->value,
+            'final_payment_status' => $payment?->status->value,
+            'previous_order_status' => $previousOrderStatus ?? $order?->status,
+            'final_order_status' => $order?->status,
+            'provider_status' => $providerStatus,
+            'reason' => $reason,
+        ];
     }
 
     /**
