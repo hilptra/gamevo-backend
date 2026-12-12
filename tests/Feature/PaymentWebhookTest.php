@@ -260,3 +260,24 @@ it('melindungi state terminal dari transisi mundur dan refund tidak memicu fulfi
     expect($paidPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED);
     Queue::assertNothingPushed();
 });
+
+it('webhook pending yang datang terlambat setelah payment paid tidak menurunkan status atau memicu fulfillment', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-LATE-PEND', 20000);
+    $order->update(['status' => 'paid']);
+    $payment->update([
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'paid_at' => now(),
+    ]);
+
+    $latePendingPayload = buildWebhookPayload('ORD-LATE-PEND', '20000.00', 'pending');
+
+    $this->postJson('/api/webhooks/payment', $latePendingPayload)
+        ->assertStatus(200);
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID);
+    expect($payment->fresh()->provider_status)->toBe('settlement');
+    expect($order->fresh()->status)->toBe('paid');
+    Queue::assertNothingPushed();
+});

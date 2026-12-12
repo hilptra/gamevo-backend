@@ -10,6 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Laravel\Sanctum\PersonalAccessToken;
 
 class ProfileController extends Controller
 {
@@ -55,7 +56,13 @@ class ProfileController extends Controller
             'password' => Hash::make($request->password),
         ])->save();
 
-        $user->tokens()->where('id', '!=', $request->user()->currentAccessToken()->id)->delete();
+        $currentToken = $user->currentAccessToken();
+
+        if ($currentToken instanceof PersonalAccessToken) {
+            $user->tokens()->where('id', '!=', $currentToken->id)->delete();
+        } else {
+            $user->tokens()->delete();
+        }
 
         return response()->json([
             'data' => new UserResource($user->fresh()),

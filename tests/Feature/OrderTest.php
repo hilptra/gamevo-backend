@@ -191,3 +191,13 @@ it('riwayat order hanya menampilkan order milik user yang login dan mendukung pa
         ->assertJsonCount(20, 'data')
         ->assertJsonPath('meta.per_page', 50);
 });
+
+it('mengembalikan 404 JSON ketika order tidak ditemukan', function () {
+    $user = User::factory()->create();
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson('/api/orders/999999')
+        ->assertStatus(404)
+        ->assertHeader('content-type', 'application/json')
+        ->assertJsonStructure(['message']);
+});

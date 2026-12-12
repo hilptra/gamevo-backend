@@ -318,3 +318,22 @@ it('menangani kegagalan Midtrans SDK secara aman tanpa membocorkan error interna
     $payment = Payment::where('order_id', $order->id)->first();
     expect($payment->status)->toBe(PaymentStatus::FAILED);
 });
+
+it('menolak manipulasi order_id negatif, non-numeric, atau tidak ditemukan dengan 422', function () {
+    $user = User::factory()->create();
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => -1])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('order_id');
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => 'abc'])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('order_id');
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => 999999])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('order_id');
+});

@@ -6,6 +6,7 @@ use App\Models\Game;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\User;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -29,52 +30,64 @@ class OrderService
         ?string $gameServerId,
         ?int $expectedGameId = null
     ): Order {
-        return DB::transaction(function () use ($user, $product, $gameAccountId, $gameServerId, $expectedGameId): Order {
-            /** @var Product $lockedProduct */
-            $lockedProduct = Product::whereKey($product->id)
-                ->lockForUpdate()
-                ->firstOrFail();
+        $maxAttempts = 3;
 
-            /** @var Game|null $lockedGame */
-            $lockedGame = Game::whereKey($lockedProduct->game_id)
-                ->lockForUpdate()
-                ->first();
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            try {
+                return DB::transaction(function () use ($user, $product, $gameAccountId, $gameServerId, $expectedGameId): Order {
+                    /** @var Product $lockedProduct */
+                    $lockedProduct = Product::whereKey($product->id)
+                        ->lockForUpdate()
+                        ->firstOrFail();
 
-            if (! $lockedProduct->is_active) {
-                throw ValidationException::withMessages([
-                    'product_id' => ['Produk tidak tersedia atau nonaktif.'],
-                ]);
+                    /** @var Game|null $lockedGame */
+                    $lockedGame = Game::whereKey($lockedProduct->game_id)
+                        ->lockForUpdate()
+                        ->first();
+
+                    if (! $lockedProduct->is_active) {
+                        throw ValidationException::withMessages([
+                            'product_id' => ['Produk tidak tersedia atau nonaktif.'],
+                        ]);
+                    }
+
+                    if (! $lockedGame || ! $lockedGame->is_active) {
+                        throw ValidationException::withMessages([
+                            'product_id' => ['Game tidak tersedia atau nonaktif.'],
+                        ]);
+                    }
+
+                    if ($expectedGameId !== null && $lockedProduct->game_id !== $expectedGameId) {
+                        throw ValidationException::withMessages([
+                            'product_id' => ['Produk tidak sesuai dengan game yang dipilih.'],
+                        ]);
+                    }
+
+                    if ($lockedGame->requires_server_id && blank($gameServerId)) {
+                        throw ValidationException::withMessages([
+                            'game_server_id' => ['Server ID wajib diisi untuk game ini!'],
+                        ]);
+                    }
+
+                    return Order::create([
+                        'order_number' => $this->generateOrderNumber(),
+                        'user_id' => $user->id,
+                        'product_id' => $lockedProduct->id,
+                        'game_account_id' => $gameAccountId,
+                        'game_server_id' => $gameServerId,
+                        'product_name_snapshot' => $lockedProduct->name,
+                        'price_snapshot' => $lockedProduct->price,
+                        'status' => 'pending',
+                    ]);
+                });
+            } catch (UniqueConstraintViolationException $e) {
+                if ($attempt === $maxAttempts) {
+                    throw $e;
+                }
             }
+        }
 
-            if (! $lockedGame || ! $lockedGame->is_active) {
-                throw ValidationException::withMessages([
-                    'product_id' => ['Game tidak tersedia atau nonaktif.'],
-                ]);
-            }
-
-            if ($expectedGameId !== null && $lockedProduct->game_id !== $expectedGameId) {
-                throw ValidationException::withMessages([
-                    'product_id' => ['Produk tidak sesuai dengan game yang dipilih.'],
-                ]);
-            }
-
-            if ($lockedGame->requires_server_id && blank($gameServerId)) {
-                throw ValidationException::withMessages([
-                    'game_server_id' => ['Server ID wajib diisi untuk game ini!'],
-                ]);
-            }
-
-            return Order::create([
-                'order_number' => $this->generateOrderNumber(),
-                'user_id' => $user->id,
-                'product_id' => $lockedProduct->id,
-                'game_account_id' => $gameAccountId,
-                'game_server_id' => $gameServerId,
-                'product_name_snapshot' => $lockedProduct->name,
-                'price_snapshot' => $lockedProduct->price,
-                'status' => 'pending',
-            ]);
-        });
+        throw new \LogicException('Unreachable order creation state.');
     }
 
     private function generateOrderNumber(): string
