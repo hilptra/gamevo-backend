@@ -1,8 +1,11 @@
 <?php
 
+use App\Enums\PaymentStatus;
 use App\Models\Game;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Models\Product;
+use App\Models\TopUpTransaction;
 use App\Models\User;
 use App\Services\OrderService;
 use Illuminate\Validation\ValidationException;
@@ -200,4 +203,160 @@ it('mengembalikan 404 JSON ketika order tidak ditemukan', function () {
         ->assertStatus(404)
         ->assertHeader('content-type', 'application/json')
         ->assertJsonStructure(['message']);
+});
+
+it('menyertakan ringkasan payment_status dan top_up_status tanpa membocorkan data internal sensitif', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 38000]);
+
+    $order = Order::create([
+        'order_number' => 'ORD-SUM-001',
+        'user_id' => $user->id,
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $product->price,
+        'status' => 'success',
+    ]);
+
+    Payment::create([
+        'order_id' => $order->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => 'ORD-SUM-001-ATT1',
+        'midtrans_transaction_id' => 'mid-secret-trx-001',
+        'snap_token' => 'snap-secret-token-001',
+        'amount' => 38000,
+        'status' => PaymentStatus::PAID,
+        'paid_at' => now(),
+    ]);
+
+    TopUpTransaction::create([
+        'order_id' => $order->id,
+        'provider' => 'mock',
+        'provider_reference_id' => 'MOCK-SECRET-REF',
+        'idempotency_key' => 'TOPUP-ORD-SUM-001',
+        'status' => 'success',
+        'request_payload' => ['internal_token' => 'do-not-leak'],
+        'response_payload' => ['message' => 'ok', 'raw_secret' => 'hidden'],
+        'attempt_count' => 1,
+        'submitted_at' => now(),
+        'reconciliation_required' => false,
+    ]);
+
+    $detailResponse = $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$order->id}");
+
+    $detailResponse->assertStatus(200)
+        ->assertJsonPath('data.status', 'success')
+        ->assertJsonPath('data.payment_status', 'paid')
+        ->assertJsonPath('data.top_up_status', 'success')
+        ->assertJsonPath('data.failure_message', null)
+        ->assertJsonMissingPath('data.snap_token')
+        ->assertJsonMissingPath('data.midtrans_transaction_id')
+        ->assertJsonMissingPath('data.provider_reference_id')
+        ->assertJsonMissingPath('data.idempotency_key')
+        ->assertJsonMissingPath('data.request_payload')
+        ->assertJsonMissingPath('data.response_payload');
+
+    $listResponse = $this->actingAs($user, 'sanctum')->getJson('/api/orders');
+
+    $listResponse->assertStatus(200)
+        ->assertJsonPath('data.0.payment_status', 'paid')
+        ->assertJsonPath('data.0.top_up_status', 'success')
+        ->assertJsonPath('data.0.failure_message', null);
+});
+
+it('mensanitasi failure_message saat payment paid tetapi top-up failed atau reconciling', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 38000]);
+
+    $failedOrder = Order::create([
+        'order_number' => 'ORD-FAIL-SAFE-001',
+        'user_id' => $user->id,
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $product->price,
+        'status' => 'failed',
+    ]);
+
+    Payment::create([
+        'order_id' => $failedOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => 'ORD-FAIL-SAFE-001',
+        'amount' => 38000,
+        'status' => PaymentStatus::PAID,
+        'paid_at' => now(),
+    ]);
+
+    TopUpTransaction::create([
+        'order_id' => $failedOrder->id,
+        'provider' => 'mock',
+        'provider_reference_id' => 'MOCK-FAIL-REF',
+        'idempotency_key' => 'TOPUP-ORD-FAIL-SAFE-001',
+        'status' => 'failed',
+        'response_payload' => [
+            'message' => 'API key mid-server-secret gagal pada https://internal-provider.local',
+            'error' => 'SQLSTATE[42P01]: Undefined table',
+        ],
+        'attempt_count' => 1,
+        'submitted_at' => now(),
+        'reconciliation_required' => false,
+    ]);
+
+    $response = $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$failedOrder->id}");
+
+    $response->assertStatus(200)
+        ->assertJsonPath('data.status', 'failed')
+        ->assertJsonPath('data.payment_status', 'paid')
+        ->assertJsonPath('data.top_up_status', 'failed');
+
+    $failureMessage = (string) $response->json('data.failure_message');
+    expect($failureMessage)->toContain('Pembayaran Anda telah diterima')
+        ->and($failureMessage)->not->toContain('mid-server-secret')
+        ->and($failureMessage)->not->toContain('internal-provider.local')
+        ->and($failureMessage)->not->toContain('SQLSTATE');
+
+    $reconcilingOrder = Order::create([
+        'order_number' => 'ORD-RECON-SAFE-002',
+        'user_id' => $user->id,
+        'product_id' => $product->id,
+        'game_account_id' => '987654321',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $product->price,
+        'status' => 'processing',
+    ]);
+
+    Payment::create([
+        'order_id' => $reconcilingOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => 'ORD-RECON-SAFE-002',
+        'amount' => 38000,
+        'status' => PaymentStatus::PAID,
+        'paid_at' => now(),
+    ]);
+
+    TopUpTransaction::create([
+        'order_id' => $reconcilingOrder->id,
+        'provider' => 'mock',
+        'idempotency_key' => 'TOPUP-ORD-RECON-SAFE-002',
+        'status' => 'reconciling',
+        'response_payload' => [
+            'error' => 'cURL error 28: internal-secret-endpoint timeout',
+        ],
+        'attempt_count' => 1,
+        'submitted_at' => now(),
+        'reconciliation_required' => true,
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$reconcilingOrder->id}")
+        ->assertStatus(200)
+        ->assertJsonPath('data.status', 'processing')
+        ->assertJsonPath('data.payment_status', 'paid')
+        ->assertJsonPath('data.top_up_status', 'reconciling')
+        ->assertJsonPath('data.failure_message', null);
 });
