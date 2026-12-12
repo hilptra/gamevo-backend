@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\User;
+use Laravel\Sanctum\TransientToken;
 
 it('berhasil login dengan kredensial benar', function () {
     User::factory()->create([
@@ -56,5 +57,55 @@ it('berhasil logout menghapus token dari database', function () {
 
     $this->assertDatabaseMissing('personal_access_tokens', [
         'id' => $tokenId,
+    ]);
+});
+
+it('logout hanya mencabut PersonalAccessToken aktif dan tidak menghapus token perangkat lain', function () {
+    $user = User::factory()->create();
+    $currentToken = $user->createToken('device-a');
+    $otherToken = $user->createToken('device-b');
+
+    $this->withToken($currentToken->plainTextToken)
+        ->postJson('/api/auth/logout')
+        ->assertStatus(200)
+        ->assertExactJson([
+            'message' => 'Logout Berhasil',
+        ]);
+
+    $this->assertDatabaseMissing('personal_access_tokens', [
+        'id' => $currentToken->accessToken->id,
+    ]);
+    $this->assertDatabaseHas('personal_access_tokens', [
+        'id' => $otherToken->accessToken->id,
+    ]);
+
+    $this->app['auth']->forgetGuards();
+
+    $this->withToken($currentToken->plainTextToken)
+        ->getJson('/api/me')
+        ->assertStatus(401);
+
+    $this->app['auth']->forgetGuards();
+
+    $this->withToken($otherToken->plainTextToken)
+        ->getJson('/api/me')
+        ->assertStatus(200);
+});
+
+it('logout aman ketika currentAccessToken berupa TransientToken tanpa menghapus token API pengguna', function () {
+    $user = User::factory()->create();
+    $existingApiToken = $user->createToken('mobile-app');
+
+    $userWithTransient = $user->withAccessToken(new TransientToken);
+
+    $this->actingAs($userWithTransient, 'sanctum')
+        ->postJson('/api/auth/logout')
+        ->assertStatus(200)
+        ->assertExactJson([
+            'message' => 'Logout Berhasil',
+        ]);
+
+    $this->assertDatabaseHas('personal_access_tokens', [
+        'id' => $existingApiToken->accessToken->id,
     ]);
 });

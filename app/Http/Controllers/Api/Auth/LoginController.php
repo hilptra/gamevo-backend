@@ -8,18 +8,20 @@ use App\Http\Resources\UserResource;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Laravel\Sanctum\PersonalAccessToken;
 
 class LoginController extends Controller
 {
-    public function login(LoginRequest $request) {
-        
+    public function login(LoginRequest $request)
+    {
+
         $user = User::where('email', $request->email)->first();
 
         if (! $user || ! Hash::check($request->password, $user->password)) {
             return response()->json([
-                'message' => 'Email atau password anda salah'
+                'message' => 'Email atau password anda salah',
             ], 401);
-        };
+        }
 
         $token = $user->createToken('auth_token')->plainTextToken;
 
@@ -29,12 +31,16 @@ class LoginController extends Controller
                 'token' => $token,
             ],
             'message' => 'Login Berhasil',
-        ],200);
+        ], 200);
     }
 
-    public function logout(Request $request) {
+    public function logout(Request $request)
+    {
+        $accessToken = $request->user()?->currentAccessToken();
 
-        $request->user()->currentAccessToken()->delete();
+        if ($accessToken instanceof PersonalAccessToken) {
+            $accessToken->delete();
+        }
 
         return response()->json([
             'message' => 'Logout Berhasil',
