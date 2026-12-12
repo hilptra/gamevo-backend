@@ -12,9 +12,10 @@ class MidtransSnapClient
 {
     public function getSnapToken(array $params): string
     {
-        $this->applySdkConfig();
-
-        return Snap::getSnapToken($params);
+        return $this->withSdkConfig(
+            fn (): string => $this->createRawSnapToken($params),
+            enableSnapSecurityFlags: true,
+        );
     }
 
     /**
@@ -32,62 +33,48 @@ class MidtransSnapClient
             throw new PaymentGatewayException('Midtrans Order ID tidak boleh kosong.');
         }
 
-        $serverKey = (string) config('services.midtrans.server_key');
-        if (trim($serverKey) === '') {
-            throw new PaymentGatewayException('Konfigurasi Midtrans Server Key belum tersedia.');
-        }
+        $rawResponse = $this->withSdkConfig(
+            function () use ($normalizedOrderId): mixed {
+                try {
+                    return $this->fetchRawTransactionStatus($normalizedOrderId);
+                } catch (PaymentGatewayException $e) {
+                    throw $e;
+                } catch (\Throwable $e) {
+                    if ($this->isNotFoundException($e)) {
+                        throw new PaymentTransactionNotFoundException(
+                            'Transaksi belum ditemukan di Midtrans.',
+                            404,
+                            $e
+                        );
+                    }
 
-        $previousServerKey = Config::$serverKey;
-        $previousIsProduction = Config::$isProduction;
-        $previousCurlOptions = Config::$curlOptions;
+                    if ($this->isTimeoutOrNetworkException($e)) {
+                        throw new PaymentGatewayException(
+                            'Timeout atau gangguan jaringan saat menghubungi Midtrans Status API.',
+                            0,
+                            $e
+                        );
+                    }
 
-        try {
-            Config::$serverKey = $serverKey;
-            Config::$isProduction = (bool) config('services.midtrans.is_production', false);
-            Config::$curlOptions = array_replace(
-                is_array($previousCurlOptions) ? $previousCurlOptions : [],
-                [
-                    // Midtrans ApiRequestor accesses $curlOptions[CURLOPT_HTTPHEADER] without isset() when curlOptions is non-empty.
-                    CURLOPT_HTTPHEADER => is_array($previousCurlOptions[CURLOPT_HTTPHEADER] ?? null)
-                        ? $previousCurlOptions[CURLOPT_HTTPHEADER]
-                        : [],
-                    CURLOPT_CONNECTTIMEOUT => 10,
-                    CURLOPT_TIMEOUT => 15,
-                ]
-            );
-
-            $rawResponse = $this->fetchRawTransactionStatus($normalizedOrderId);
-        } catch (PaymentGatewayException $e) {
-            throw $e;
-        } catch (\Throwable $e) {
-            if ($this->isNotFoundException($e)) {
-                throw new PaymentTransactionNotFoundException(
-                    'Transaksi belum ditemukan di Midtrans.',
-                    404,
-                    $e
-                );
-            }
-
-            if ($this->isTimeoutOrNetworkException($e)) {
-                throw new PaymentGatewayException(
-                    'Timeout atau gangguan jaringan saat menghubungi Midtrans Status API.',
-                    0,
-                    $e
-                );
-            }
-
-            throw new PaymentGatewayException(
-                'Gagal mengambil status transaksi dari gateway pembayaran.',
-                0,
-                $e
-            );
-        } finally {
-            Config::$serverKey = $previousServerKey;
-            Config::$isProduction = $previousIsProduction;
-            Config::$curlOptions = $previousCurlOptions;
-        }
+                    throw new PaymentGatewayException(
+                        'Gagal mengambil status transaksi dari gateway pembayaran.',
+                        0,
+                        $e
+                    );
+                }
+            },
+            additionalCurlOptions: [
+                CURLOPT_CONNECTTIMEOUT => 10,
+                CURLOPT_TIMEOUT => 15,
+            ],
+        );
 
         return $this->normalizeResponseToArray($rawResponse);
+    }
+
+    protected function createRawSnapToken(array $params): string
+    {
+        return Snap::getSnapToken($params);
     }
 
     protected function fetchRawTransactionStatus(string $midtransOrderId): mixed
@@ -95,12 +82,61 @@ class MidtransSnapClient
         return Transaction::status($midtransOrderId);
     }
 
-    private function applySdkConfig(): void
-    {
-        Config::$serverKey = (string) config('services.midtrans.server_key');
-        Config::$isProduction = (bool) config('services.midtrans.is_production', false);
-        Config::$isSanitized = true;
-        Config::$is3ds = true;
+    /**
+     * Execute a Midtrans SDK call with isolated static Config state and always restore prior values.
+     *
+     * @template TReturn
+     *
+     * @param  callable(): TReturn  $callback
+     * @param  array<int, mixed>  $additionalCurlOptions
+     * @return TReturn
+     */
+    private function withSdkConfig(
+        callable $callback,
+        bool $enableSnapSecurityFlags = false,
+        array $additionalCurlOptions = [],
+    ): mixed {
+        $serverKey = (string) config('services.midtrans.server_key');
+        if (trim($serverKey) === '') {
+            throw new PaymentGatewayException('Konfigurasi Midtrans Server Key belum tersedia.');
+        }
+
+        $previousServerKey = Config::$serverKey;
+        $previousIsProduction = Config::$isProduction;
+        $previousIsSanitized = Config::$isSanitized;
+        $previousIs3ds = Config::$is3ds;
+        $previousCurlOptions = Config::$curlOptions;
+
+        try {
+            Config::$serverKey = $serverKey;
+            Config::$isProduction = (bool) config('services.midtrans.is_production', false);
+
+            if ($enableSnapSecurityFlags) {
+                Config::$isSanitized = true;
+                Config::$is3ds = true;
+            }
+
+            if ($additionalCurlOptions !== []) {
+                Config::$curlOptions = array_replace(
+                    is_array($previousCurlOptions) ? $previousCurlOptions : [],
+                    [
+                        // Midtrans ApiRequestor accesses $curlOptions[CURLOPT_HTTPHEADER] without isset() when curlOptions is non-empty.
+                        CURLOPT_HTTPHEADER => is_array($previousCurlOptions[CURLOPT_HTTPHEADER] ?? null)
+                            ? $previousCurlOptions[CURLOPT_HTTPHEADER]
+                            : [],
+                        ...$additionalCurlOptions,
+                    ],
+                );
+            }
+
+            return $callback();
+        } finally {
+            Config::$serverKey = $previousServerKey;
+            Config::$isProduction = $previousIsProduction;
+            Config::$isSanitized = $previousIsSanitized;
+            Config::$is3ds = $previousIs3ds;
+            Config::$curlOptions = $previousCurlOptions;
+        }
     }
 
     /**

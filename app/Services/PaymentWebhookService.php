@@ -105,25 +105,25 @@ class PaymentWebhookService
             );
         }
 
-        $hasCurrency = array_key_exists('currency', $payload)
-            && $payload['currency'] !== null
-            && (! is_scalar($payload['currency']) || trim((string) $payload['currency']) !== '');
+        $currencyProvided = array_key_exists('currency', $payload);
 
-        if ($requireIdrCurrency || $hasCurrency) {
-            $currency = isset($payload['currency']) && is_scalar($payload['currency'])
-                ? strtoupper(trim((string) $payload['currency']))
+        if ($requireIdrCurrency || $currencyProvided) {
+            $currency = isset($payload['currency']) && is_string($payload['currency'])
+                ? strtoupper(trim($payload['currency']))
                 : '';
 
             if ($currency !== 'IDR') {
-                Log::warning('Midtrans status currency is not IDR', [
+                Log::warning('Midtrans status currency is invalid or not IDR', [
                     'midtrans_order_id' => $midtransOrderId,
-                    'currency' => is_scalar($payload['currency'] ?? null) ? (string) $payload['currency'] : null,
+                    'currency' => is_scalar($payload['currency'] ?? null)
+                        ? (string) $payload['currency']
+                        : get_debug_type($payload['currency'] ?? null),
                 ]);
 
                 return $this->buildResult(
                     outcome: 'invalid_currency',
                     midtransOrderId: $midtransOrderId,
-                    reason: 'Currency transaksi bukan IDR.'
+                    reason: 'Currency transaksi tidak valid atau bukan IDR.'
                 );
             }
         }

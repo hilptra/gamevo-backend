@@ -281,3 +281,59 @@ it('webhook pending yang datang terlambat setelah payment paid tidak menurunkan 
     expect($order->fresh()->status)->toBe('paid');
     Queue::assertNothingPushed();
 });
+
+it('menerima webhook dengan currency IDR dan memproses pembayaran', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CUR-IDR', 20000);
+
+    $payload = buildWebhookPayload('ORD-CUR-IDR', '20000.00', 'settlement');
+    $payload['currency'] = ' idr ';
+
+    $this->postJson('/api/webhooks/payment', $payload)
+        ->assertStatus(200);
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID);
+    expect($order->fresh()->status)->toBe('paid');
+    Queue::assertPushed(ProcessTopUp::class, 1);
+});
+
+it('menolak webhook dengan currency selain IDR tanpa mengubah status atau dispatch job', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CUR-USD', 20000);
+
+    $payload = buildWebhookPayload('ORD-CUR-USD', '20000.00', 'settlement');
+    $payload['currency'] = 'USD';
+
+    $this->postJson('/api/webhooks/payment', $payload)
+        ->assertStatus(422)
+        ->assertJsonPath('message', 'Invalid transaction currency.');
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING);
+    expect($order->fresh()->status)->toBe('pending');
+    $this->assertDatabaseHas('payment_webhook_logs', [
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+    Queue::assertNothingPushed();
+});
+
+it('menolak webhook dengan currency kosong atau tidak valid tanpa mengubah status atau dispatch job', function (mixed $invalidCurrency) {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-CUR-BAD', 20000);
+
+    $payload = buildWebhookPayload('ORD-CUR-BAD', '20000.00', 'settlement');
+    $payload['currency'] = $invalidCurrency;
+
+    $this->postJson('/api/webhooks/payment', $payload)
+        ->assertStatus(422)
+        ->assertJsonPath('message', 'Invalid transaction currency.');
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING);
+    expect($order->fresh()->status)->toBe('pending');
+    Queue::assertNothingPushed();
+})->with([
+    'empty string' => [''],
+    'whitespace only' => ['   '],
+    'null value' => [null],
+    'non-string numeric' => [123],
+]);

@@ -209,14 +209,24 @@ it('menolak hasil rekonsiliasi jika nominal gross_amount tidak sesuai', function
     Queue::assertNothingPushed();
 });
 
-it('menolak hasil rekonsiliasi jika currency bukan IDR', function () {
+it('menolak hasil rekonsiliasi jika currency bukan IDR, kosong, atau tidak tersedia', function (array $overrideFields) {
     Queue::fake();
     [$order, $payment] = createReconciliationFixture('ORD-RECON-CUR', 38000);
 
-    $this->mock(MidtransSnapClient::class, function ($mock) {
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($overrideFields) {
+        $response = buildMidtransStatusResponse('ORD-RECON-CUR', '38000.00', 'settlement', 'accept', 'IDR');
+
+        foreach ($overrideFields as $key => $value) {
+            if ($value === '__UNSET__') {
+                unset($response[$key]);
+            } else {
+                $response[$key] = $value;
+            }
+        }
+
         $mock->shouldReceive('getTransactionStatus')
             ->once()
-            ->andReturn(buildMidtransStatusResponse('ORD-RECON-CUR', '38000.00', 'settlement', 'accept', 'USD'));
+            ->andReturn($response);
     });
 
     $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
@@ -226,7 +236,11 @@ it('menolak hasil rekonsiliasi jika currency bukan IDR', function () {
         ->and($order->fresh()->status)->toBe('pending');
 
     Queue::assertNothingPushed();
-});
+})->with([
+    'non-IDR USD' => [['currency' => 'USD']],
+    'empty currency' => [['currency' => '']],
+    'missing currency' => [['currency' => '__UNSET__']],
+]);
 
 it('menolak hasil rekonsiliasi jika order_id dari Midtrans tidak cocok dengan payment lokal', function () {
     Queue::fake();
@@ -432,46 +446,157 @@ it('MidtransSnapClient menormalisasi stdClass, mendeteksi 404, dan merestorasi C
         'services.midtrans.is_production' => false,
     ]);
 
-    Config::$curlOptions = [CURLOPT_SSL_VERIFYPEER => true];
+    $previousServerKey = Config::$serverKey;
+    $previousIsProduction = Config::$isProduction;
+    $previousIsSanitized = Config::$isSanitized;
+    $previousIs3ds = Config::$is3ds;
+    $previousCurlOptions = Config::$curlOptions;
 
-    $client = new class extends MidtransSnapClient
-    {
-        public mixed $stubResult = null;
+    try {
+        Config::$serverKey = 'PRE-EXISTING-KEY';
+        Config::$isProduction = true;
+        Config::$isSanitized = false;
+        Config::$is3ds = false;
+        Config::$curlOptions = [CURLOPT_SSL_VERIFYPEER => true];
 
-        public ?\Throwable $stubException = null;
-
-        protected function fetchRawTransactionStatus(string $midtransOrderId): mixed
+        $client = new class extends MidtransSnapClient
         {
-            if ($this->stubException !== null) {
-                throw $this->stubException;
+            public mixed $stubResult = null;
+
+            public ?Throwable $stubException = null;
+
+            public ?string $capturedServerKey = null;
+
+            public ?bool $capturedIsProduction = null;
+
+            protected function fetchRawTransactionStatus(string $midtransOrderId): mixed
+            {
+                $this->capturedServerKey = Config::$serverKey;
+                $this->capturedIsProduction = Config::$isProduction;
+
+                if ($this->stubException !== null) {
+                    throw $this->stubException;
+                }
+
+                return $this->stubResult;
             }
+        };
 
-            return $this->stubResult;
-        }
-    };
+        $client->stubResult = (object) [
+            'status_code' => '200',
+            'order_id' => 'ORD-SDK-001',
+            'gross_amount' => '38000.00',
+            'currency' => 'IDR',
+            'transaction_status' => 'settlement',
+        ];
 
-    $client->stubResult = (object) [
-        'status_code' => '200',
-        'order_id' => 'ORD-SDK-001',
-        'gross_amount' => '38000.00',
-        'currency' => 'IDR',
-        'transaction_status' => 'settlement',
-    ];
+        $normalized = $client->getTransactionStatus('ORD-SDK-001');
 
-    $normalized = $client->getTransactionStatus('ORD-SDK-001');
+        expect($normalized)->toBeArray()
+            ->and($normalized['order_id'])->toBe('ORD-SDK-001')
+            ->and($normalized['transaction_status'])->toBe('settlement')
+            ->and($client->capturedServerKey)->toBe('SB-Mid-server-test-key')
+            ->and($client->capturedIsProduction)->toBeFalse()
+            ->and(Config::$serverKey)->toBe('PRE-EXISTING-KEY')
+            ->and(Config::$isProduction)->toBeTrue()
+            ->and(Config::$isSanitized)->toBeFalse()
+            ->and(Config::$is3ds)->toBeFalse()
+            ->and(Config::$curlOptions)->toBe([CURLOPT_SSL_VERIFYPEER => true]);
 
-    expect($normalized)->toBeArray()
-        ->and($normalized['order_id'])->toBe('ORD-SDK-001')
-        ->and($normalized['transaction_status'])->toBe('settlement')
-        ->and(Config::$curlOptions)->toBe([CURLOPT_SSL_VERIFYPEER => true]);
+        $client->stubException = new Exception(
+            'Midtrans API is returning API error. HTTP status code: 404 API response: {"status_code":"404"}',
+            404
+        );
 
-    $client->stubException = new \Exception(
-        'Midtrans API is returning API error. HTTP status code: 404 API response: {"status_code":"404"}',
-        404
-    );
+        expect(fn () => $client->getTransactionStatus('ORD-SDK-404'))
+            ->toThrow(PaymentTransactionNotFoundException::class);
 
-    expect(fn () => $client->getTransactionStatus('ORD-SDK-404'))
-        ->toThrow(PaymentTransactionNotFoundException::class);
+        expect(Config::$serverKey)->toBe('PRE-EXISTING-KEY')
+            ->and(Config::$isProduction)->toBeTrue()
+            ->and(Config::$curlOptions)->toBe([CURLOPT_SSL_VERIFYPEER => true]);
+    } finally {
+        Config::$serverKey = $previousServerKey;
+        Config::$isProduction = $previousIsProduction;
+        Config::$isSanitized = $previousIsSanitized;
+        Config::$is3ds = $previousIs3ds;
+        Config::$curlOptions = $previousCurlOptions;
+    }
+});
 
-    expect(Config::$curlOptions)->toBe([CURLOPT_SSL_VERIFYPEER => true]);
+it('MidtransSnapClient::getSnapToken mengisolasi dan memulihkan seluruh Config SDK setelah sukses maupun exception', function () {
+    config([
+        'services.midtrans.server_key' => 'SB-Mid-server-snap-key',
+        'services.midtrans.is_production' => false,
+    ]);
+
+    $previousServerKey = Config::$serverKey;
+    $previousIsProduction = Config::$isProduction;
+    $previousIsSanitized = Config::$isSanitized;
+    $previousIs3ds = Config::$is3ds;
+    $previousCurlOptions = Config::$curlOptions;
+
+    try {
+        Config::$serverKey = 'LEGACY-SERVER-KEY';
+        Config::$isProduction = true;
+        Config::$isSanitized = false;
+        Config::$is3ds = false;
+        Config::$curlOptions = [CURLOPT_TIMEOUT => 99];
+
+        $client = new class extends MidtransSnapClient
+        {
+            public bool $shouldThrow = false;
+
+            public ?string $capturedServerKey = null;
+
+            public ?bool $capturedIsProduction = null;
+
+            public ?bool $capturedIsSanitized = null;
+
+            public ?bool $capturedIs3ds = null;
+
+            protected function createRawSnapToken(array $params): string
+            {
+                $this->capturedServerKey = Config::$serverKey;
+                $this->capturedIsProduction = Config::$isProduction;
+                $this->capturedIsSanitized = Config::$isSanitized;
+                $this->capturedIs3ds = Config::$is3ds;
+
+                if ($this->shouldThrow) {
+                    throw new RuntimeException('Simulated Snap API failure');
+                }
+
+                return 'snap-isolated-token';
+            }
+        };
+
+        $token = $client->getSnapToken(['transaction_details' => ['order_id' => 'ORD-1', 'gross_amount' => 10000]]);
+
+        expect($token)->toBe('snap-isolated-token')
+            ->and($client->capturedServerKey)->toBe('SB-Mid-server-snap-key')
+            ->and($client->capturedIsProduction)->toBeFalse()
+            ->and($client->capturedIsSanitized)->toBeTrue()
+            ->and($client->capturedIs3ds)->toBeTrue()
+            ->and(Config::$serverKey)->toBe('LEGACY-SERVER-KEY')
+            ->and(Config::$isProduction)->toBeTrue()
+            ->and(Config::$isSanitized)->toBeFalse()
+            ->and(Config::$is3ds)->toBeFalse()
+            ->and(Config::$curlOptions)->toBe([CURLOPT_TIMEOUT => 99]);
+
+        $client->shouldThrow = true;
+
+        expect(fn () => $client->getSnapToken(['transaction_details' => ['order_id' => 'ORD-2', 'gross_amount' => 10000]]))
+            ->toThrow(RuntimeException::class);
+
+        expect(Config::$serverKey)->toBe('LEGACY-SERVER-KEY')
+            ->and(Config::$isProduction)->toBeTrue()
+            ->and(Config::$isSanitized)->toBeFalse()
+            ->and(Config::$is3ds)->toBeFalse()
+            ->and(Config::$curlOptions)->toBe([CURLOPT_TIMEOUT => 99]);
+    } finally {
+        Config::$serverKey = $previousServerKey;
+        Config::$isProduction = $previousIsProduction;
+        Config::$isSanitized = $previousIsSanitized;
+        Config::$is3ds = $previousIs3ds;
+        Config::$curlOptions = $previousCurlOptions;
+    }
 });

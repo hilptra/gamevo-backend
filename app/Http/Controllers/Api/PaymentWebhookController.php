@@ -64,6 +64,7 @@ class PaymentWebhookController extends Controller
             'payment_not_found' => response()->json(['message' => 'Payment not found.'], 404),
             'amount_mismatch' => response()->json(['message' => 'Gross amount mismatch.'], 422),
             'invalid_status' => response()->json(['message' => 'Unsupported transaction status.'], 422),
+            'invalid_currency' => response()->json(['message' => 'Invalid transaction currency.'], 422),
             default => response()->json(['message' => 'Webhook processed.']),
         };
     }
