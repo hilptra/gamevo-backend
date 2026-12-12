@@ -24,8 +24,8 @@ class UpdateProfileRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'name' => ['sometimes','string','max:255'],
-            'email' => ['sometimes','string','email',Rule::unique('users','email')->ignore($this->user()->id)]
+            'name' => ['sometimes', 'string', 'max:255'],
+            'email' => ['sometimes', 'string', 'email', 'max:255', Rule::unique('users', 'email')->ignore($this->user()->id)],
         ];
     }
 }
