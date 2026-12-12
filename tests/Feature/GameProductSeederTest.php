@@ -1,0 +1,120 @@
+<?php
+
+use App\Models\Game;
+use App\Models\Order;
+use App\Models\Product;
+use App\Models\User;
+use Database\Seeders\DatabaseSeeder;
+use Database\Seeders\ProductSeeder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+
+it('melakukan seeding game dan produk demo sesuai struktur katalog', function () {
+    $this->seed(DatabaseSeeder::class);
+
+    expect(Game::count())->toBe(2)
+        ->and(Product::count())->toBe(4);
+
+    $ml = Game::where('slug', 'mobile-legends')->firstOrFail();
+    $ff = Game::where('slug', 'free-fire')->firstOrFail();
+
+    expect($ml->name)->toBe('Mobile Legends')
+        ->and($ml->thumbnail)->toBeNull()
+        ->and($ml->requires_server_id)->toBeTrue()
+        ->and($ml->is_active)->toBeTrue();
+
+    expect($ff->name)->toBe('Free Fire')
+        ->and($ff->thumbnail)->toBeNull()
+        ->and($ff->requires_server_id)->toBeFalse()
+        ->and($ff->is_active)->toBeTrue();
+
+    $mlProducts = $ml->products()->orderBy('sort_order')->get();
+    $ffProducts = $ff->products()->orderBy('sort_order')->get();
+
+    expect($mlProducts->pluck('name')->all())->toBe(['86 Diamonds', '172 Diamonds'])
+        ->and($mlProducts->pluck('sort_order')->all())->toBe([1, 2])
+        ->and($ffProducts->pluck('name')->all())->toBe(['70 Diamonds', '140 Diamonds'])
+        ->and($ffProducts->pluck('sort_order')->all())->toBe([1, 2]);
+
+    foreach (Product::all() as $product) {
+        expect((float) $product->price)->toBeGreaterThan(0.0)
+            ->and($product->is_active)->toBeTrue();
+    }
+
+    $this->getJson('/api/games')
+        ->assertOk()
+        ->assertJsonCount(2, 'data');
+
+    $this->getJson('/api/games/mobile-legends')
+        ->assertOk()
+        ->assertJsonPath('data.slug', 'mobile-legends')
+        ->assertJsonPath('data.products.0.name', '86 Diamonds')
+        ->assertJsonPath('data.products.1.name', '172 Diamonds');
+
+    $this->getJson('/api/games/free-fire')
+        ->assertOk()
+        ->assertJsonPath('data.slug', 'free-fire')
+        ->assertJsonPath('data.products.0.name', '70 Diamonds')
+        ->assertJsonPath('data.products.1.name', '140 Diamonds');
+});
+
+it('idempotent ketika dijalankan berulang kali dan mempertahankan id produk yang direferensikan order', function () {
+    $this->seed(DatabaseSeeder::class);
+
+    $mlBefore = Game::where('slug', 'mobile-legends')->firstOrFail();
+    $mlProductBefore = Product::where('game_id', $mlBefore->id)
+        ->where('name', '86 Diamonds')
+        ->firstOrFail();
+    $ffBefore = Game::where('slug', 'free-fire')->firstOrFail();
+    $ffSecondBefore = Product::where('game_id', $ffBefore->id)
+        ->where('name', '140 Diamonds')
+        ->firstOrFail();
+
+    // Simulasikan produk sudah direferensikan oleh order agar tidak boleh terhapus/berubah ID.
+    $user = User::factory()->create();
+    Order::create([
+        'order_number' => 'ORD-SEEDER-TEST-001',
+        'user_id' => $user->id,
+        'product_id' => $mlProductBefore->id,
+        'game_account_id' => '123456789',
+        'game_server_id' => '1234',
+        'product_name_snapshot' => $mlProductBefore->name,
+        'price_snapshot' => $mlProductBefore->price,
+        'status' => 'pending',
+    ]);
+
+    // Data existing lain tidak boleh dihapus atau dinonaktifkan oleh seeder.
+    $customGame = Game::factory()->create([
+        'name' => 'Custom Game',
+        'slug' => 'custom-game',
+        'is_active' => true,
+    ]);
+    $customProduct = Product::factory()->create([
+        'game_id' => $customGame->id,
+        'name' => 'Custom Item',
+        'is_active' => true,
+    ]);
+
+    $this->seed(DatabaseSeeder::class);
+
+    expect(Game::count())->toBe(3)
+        ->and(Product::count())->toBe(5);
+
+    $mlAfter = Game::where('slug', 'mobile-legends')->firstOrFail();
+    $mlProductAfter = Product::where('game_id', $mlAfter->id)
+        ->where('name', '86 Diamonds')
+        ->firstOrFail();
+    $ffSecondAfter = Product::where('game_id', $ffBefore->id)
+        ->where('name', '140 Diamonds')
+        ->firstOrFail();
+
+    expect($mlAfter->id)->toBe($mlBefore->id)
+        ->and($mlProductAfter->id)->toBe($mlProductBefore->id)
+        ->and($ffSecondAfter->id)->toBe($ffSecondBefore->id)
+        ->and(Game::find($customGame->id)?->is_active)->toBeTrue()
+        ->and(Product::find($customProduct->id)?->is_active)->toBeTrue();
+});
+
+it('melempar ModelNotFoundException jika ProductSeeder dijalankan sebelum game tersedia', function () {
+    expect(fn () => $this->seed(ProductSeeder::class))
+        ->toThrow(ModelNotFoundException::class);
+});
