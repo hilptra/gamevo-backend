@@ -53,11 +53,13 @@ Route::middleware('auth:sanctum')->group(function() {
 
     // Order
     Route::post('games/{game}/validate-account', [OrderController::class, 'validateAccount'])
+        ->whereNumber('game')
         ->middleware('throttle:validate-account');
     Route::get('orders', [OrderController::class, 'index']);
     Route::post('orders', [OrderController::class, 'store'])
         ->middleware('throttle:orders');
-    Route::get('orders/{order}', [OrderController::class, 'show']);
+    Route::get('orders/{order}', [OrderController::class, 'show'])
+        ->whereNumber('order');
 
     // Payment
     Route::post('payments', [PaymentController::class, 'store'])

@@ -360,3 +360,76 @@ it('mensanitasi failure_message saat payment paid tetapi top-up failed atau reco
         ->assertJsonPath('data.top_up_status', 'reconciling')
         ->assertJsonPath('data.failure_message', null);
 });
+
+it('menolak parameter game nonnumerik pada validate-account dengan 404 JSON tanpa 500', function (string $invalidGameParam) {
+    $user = User::factory()->create();
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/games/{$invalidGameParam}/validate-account", [
+            'game_account_id' => '123456789',
+        ])
+        ->assertStatus(404)
+        ->assertHeader('content-type', 'application/json')
+        ->assertJsonStructure(['message']);
+})->with([
+    'slug game' => ['mobile-legends'],
+    'string alfabet' => ['abc'],
+    'alfanumerik' => ['12abc'],
+    'negatif' => ['-1'],
+]);
+
+it('menolak parameter order nonnumerik pada detail order dengan 404 JSON tanpa 500', function (string $invalidOrderParam) {
+    $user = User::factory()->create();
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$invalidOrderParam}")
+        ->assertStatus(404)
+        ->assertHeader('content-type', 'application/json')
+        ->assertJsonStructure(['message']);
+})->with([
+    'string alfabet' => ['abc'],
+    'order number' => ['ORD-20261212-HMYNOU'],
+    'alfanumerik' => ['14abc'],
+    'negatif' => ['-1'],
+]);
+
+it('parameter game dan order numerik tetap bekerja dengan autentikasi dan ownership policy', function () {
+    $owner = User::factory()->create();
+    $other = User::factory()->create();
+    $game = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 20000]);
+
+    $order = Order::create([
+        'order_number' => 'ORD-ROUTE-NUM-1',
+        'user_id' => $owner->id,
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+        'product_name_snapshot' => $product->name,
+        'price_snapshot' => $product->price,
+        'status' => 'pending',
+    ]);
+
+    // Guest remains blocked with 401 on numeric IDs
+    $this->postJson("/api/games/{$game->id}/validate-account", [
+        'game_account_id' => '123456789',
+    ])->assertStatus(401);
+    $this->getJson("/api/orders/{$order->id}")->assertStatus(401);
+
+    // Non-owner remains blocked with 403 on numeric order ID
+    $this->actingAs($other, 'sanctum')
+        ->getJson("/api/orders/{$order->id}")
+        ->assertStatus(403);
+
+    // Owner succeeds on numeric game & order IDs
+    $this->actingAs($owner, 'sanctum')
+        ->postJson("/api/games/{$game->id}/validate-account", [
+            'game_account_id' => '123456789',
+        ])
+        ->assertStatus(200)
+        ->assertJsonPath('data.valid', true);
+
+    $this->actingAs($owner, 'sanctum')
+        ->getJson("/api/orders/{$order->id}")
+        ->assertStatus(200)
+        ->assertJsonPath('data.id', $order->id);
+});
