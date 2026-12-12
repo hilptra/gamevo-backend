@@ -16,6 +16,7 @@ use App\Services\TopUp\TopUpProviderInterface;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Midtrans\Config;
+use Midtrans\MT_Tests;
 
 function createReconciliationFixture(
     string $orderNumber = 'ORD-RECON-001',
@@ -554,12 +555,16 @@ it('MidtransSnapClient::getSnapToken mengisolasi dan memulihkan seluruh Config S
 
             public ?bool $capturedIs3ds = null;
 
+            /** @var array<int, mixed>|null */
+            public ?array $capturedCurlOptions = null;
+
             protected function createRawSnapToken(array $params): string
             {
                 $this->capturedServerKey = Config::$serverKey;
                 $this->capturedIsProduction = Config::$isProduction;
                 $this->capturedIsSanitized = Config::$isSanitized;
                 $this->capturedIs3ds = Config::$is3ds;
+                $this->capturedCurlOptions = Config::$curlOptions;
 
                 if ($this->shouldThrow) {
                     throw new RuntimeException('Simulated Snap API failure');
@@ -576,6 +581,8 @@ it('MidtransSnapClient::getSnapToken mengisolasi dan memulihkan seluruh Config S
             ->and($client->capturedIsProduction)->toBeFalse()
             ->and($client->capturedIsSanitized)->toBeTrue()
             ->and($client->capturedIs3ds)->toBeTrue()
+            ->and($client->capturedCurlOptions[CURLOPT_CONNECTTIMEOUT])->toBe(10)
+            ->and($client->capturedCurlOptions[CURLOPT_TIMEOUT])->toBe(30)
             ->and(Config::$serverKey)->toBe('LEGACY-SERVER-KEY')
             ->and(Config::$isProduction)->toBeTrue()
             ->and(Config::$isSanitized)->toBeFalse()
@@ -728,3 +735,72 @@ it('rekonsiliasi payment PAID dengan order paid, processing, atau success tetap 
     'processing order' => ['processing'],
     'success order' => ['success'],
 ]);
+
+it('MidtransSnapClient::getSnapToken dan getTransactionStatus menerapkan timeout eksplisit pada SDK tanpa menghilangkan header autentikasi dan merestorasi Config', function () {
+    require_once base_path('vendor/midtrans/midtrans-php/tests/MT_Tests.php');
+
+    config([
+        'services.midtrans.server_key' => 'SB-Mid-server-sdk-stub',
+        'services.midtrans.is_production' => false,
+    ]);
+
+    $previousServerKey = Config::$serverKey;
+    $previousIsProduction = Config::$isProduction;
+    $previousIsSanitized = Config::$isSanitized;
+    $previousIs3ds = Config::$is3ds;
+    $previousCurlOptions = Config::$curlOptions;
+
+    try {
+        Config::$serverKey = 'OUTSIDE-KEY';
+        Config::$isProduction = true;
+        Config::$curlOptions = [];
+
+        MT_Tests::reset();
+        MT_Tests::$stubHttp = true;
+        MT_Tests::$stubHttpResponse = json_encode(['token' => 'sdk-stub-snap-token']);
+
+        $client = new MidtransSnapClient;
+        $snapToken = $client->getSnapToken([
+            'transaction_details' => [
+                'order_id' => 'ORD-SDK-TIMEOUT-1',
+                'gross_amount' => 38000,
+            ],
+        ]);
+
+        $snapCurl = MT_Tests::$lastHttpRequest['curl'] ?? [];
+
+        expect($snapToken)->toBe('sdk-stub-snap-token')
+            ->and($snapCurl[CURLOPT_CONNECTTIMEOUT] ?? null)->toBe(10)
+            ->and($snapCurl[CURLOPT_TIMEOUT] ?? null)->toBe(30)
+            ->and($snapCurl[CURLOPT_HTTPHEADER] ?? [])->toContain('Content-Type: application/json')
+            ->and(collect($snapCurl[CURLOPT_HTTPHEADER] ?? [])->contains(
+                fn (string $header): bool => str_starts_with($header, 'Authorization: Basic ')
+            ))->toBeTrue()
+            ->and(Config::$serverKey)->toBe('OUTSIDE-KEY')
+            ->and(Config::$isProduction)->toBeTrue()
+            ->and(Config::$curlOptions)->toBe([]);
+
+        MT_Tests::$stubHttpResponse = json_encode([
+            'status_code' => '200',
+            'order_id' => 'ORD-SDK-TIMEOUT-1',
+            'gross_amount' => '38000.00',
+            'currency' => 'IDR',
+            'transaction_status' => 'settlement',
+        ]);
+
+        $status = $client->getTransactionStatus('ORD-SDK-TIMEOUT-1');
+        $statusCurl = MT_Tests::$lastHttpRequest['curl'] ?? [];
+
+        expect($status['transaction_status'])->toBe('settlement')
+            ->and($statusCurl[CURLOPT_CONNECTTIMEOUT] ?? null)->toBe(10)
+            ->and($statusCurl[CURLOPT_TIMEOUT] ?? null)->toBe(15)
+            ->and(Config::$curlOptions)->toBe([]);
+    } finally {
+        MT_Tests::reset();
+        Config::$serverKey = $previousServerKey;
+        Config::$isProduction = $previousIsProduction;
+        Config::$isSanitized = $previousIsSanitized;
+        Config::$is3ds = $previousIs3ds;
+        Config::$curlOptions = $previousCurlOptions;
+    }
+});

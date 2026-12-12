@@ -15,6 +15,10 @@ class MidtransSnapClient
         $token = $this->withSdkConfig(
             fn (): string => $this->createRawSnapToken($params),
             enableSnapSecurityFlags: true,
+            additionalCurlOptions: [
+                CURLOPT_CONNECTTIMEOUT => 10,
+                CURLOPT_TIMEOUT => 30,
+            ],
         );
 
         $normalizedToken = trim($token);
@@ -124,15 +128,22 @@ class MidtransSnapClient
             }
 
             if ($additionalCurlOptions !== []) {
+                $existingHeaders = is_array($previousCurlOptions[CURLOPT_HTTPHEADER] ?? null)
+                    ? $previousCurlOptions[CURLOPT_HTTPHEADER]
+                    : [];
+
+                // Pass arrays separately to array_replace() so integer CURLOPT_* keys are preserved
+                // (array unpacking `...` reindexes integer keys starting after CURLOPT_HTTPHEADER = 10023).
                 Config::$curlOptions = array_replace(
                     is_array($previousCurlOptions) ? $previousCurlOptions : [],
                     [
-                        // Midtrans ApiRequestor accesses $curlOptions[CURLOPT_HTTPHEADER] without isset() when curlOptions is non-empty.
-                        CURLOPT_HTTPHEADER => is_array($previousCurlOptions[CURLOPT_HTTPHEADER] ?? null)
-                            ? $previousCurlOptions[CURLOPT_HTTPHEADER]
-                            : [],
-                        ...$additionalCurlOptions,
+                        // Midtrans ApiRequestor requires a truthy CURLOPT_HTTPHEADER array when curlOptions is non-empty,
+                        // otherwise its `else` branch wipes out Content-Type and Authorization headers with [].
+                        CURLOPT_HTTPHEADER => $existingHeaders !== []
+                            ? $existingHeaders
+                            : ['Accept: application/json'],
                     ],
+                    $additionalCurlOptions,
                 );
             }
 

@@ -15,13 +15,24 @@ class PaymentWebhookService
 {
     public function hasRequiredFields(array $payload): bool
     {
-        foreach (['order_id', 'status_code', 'gross_amount', 'signature_key', 'transaction_status'] as $field) {
-            if (! isset($payload[$field]) || (is_string($payload[$field]) && trim($payload[$field]) === '')) {
+        foreach (['order_id', 'status_code', 'signature_key', 'transaction_status'] as $field) {
+            if (! isset($payload[$field]) || ! is_string($payload[$field]) || trim($payload[$field]) === '') {
                 return false;
             }
         }
 
-        return is_numeric($payload['gross_amount']);
+        if (! isset($payload['gross_amount'])) {
+            return false;
+        }
+
+        $grossAmount = $payload['gross_amount'];
+
+        if (! is_string($grossAmount) && ! is_int($grossAmount) && ! is_float($grossAmount)) {
+            return false;
+        }
+
+        return is_numeric($grossAmount)
+            && preg_match('/^\d+(?:\.\d+)?$/', trim((string) $grossAmount)) === 1;
     }
 
     public function isValidSignature(array $payload): bool

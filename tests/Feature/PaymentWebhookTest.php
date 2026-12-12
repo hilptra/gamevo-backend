@@ -799,3 +799,42 @@ it('settlement ulang pada payment PAID dengan order paid, processing, atau succe
     'processing order' => ['processing'],
     'success order' => ['success'],
 ]);
+
+it('menolak payload webhook dengan tipe non-string atau non-numeric dengan HTTP 422 tanpa HTTP 500 atau mutasi status', function (string $field, mixed $invalidValue) {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-TYPE-GUARD-1', 25000);
+
+    $payload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+    $payload[$field] = $invalidValue;
+
+    $this->postJson('/api/webhooks/payment', $payload)
+        ->assertStatus(422)
+        ->assertJsonPath('message', 'Missing or invalid webhook payload fields.');
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($order->fresh()->status)->toBe('pending')
+        ->and(PaymentWebhookLog::latest('id')->first()->signature_valid)->toBeFalse()
+        ->and(PaymentWebhookLog::latest('id')->first()->processed)->toBeFalse();
+
+    // Valid payload afterward must still succeed cleanly
+    $validPayload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+    $this->postJson('/api/webhooks/payment', $validPayload)->assertStatus(200);
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID);
+})->with([
+    'order_id array' => ['order_id', ['ORD-TYPE-GUARD-1']],
+    'order_id whitespace' => ['order_id', '   '],
+    'order_id boolean' => ['order_id', true],
+    'status_code array' => ['status_code', ['200']],
+    'status_code object map' => ['status_code', ['code' => '200']],
+    'status_code empty string' => ['status_code', ''],
+    'signature_key array' => ['signature_key', ['sig']],
+    'signature_key whitespace' => ['signature_key', '   '],
+    'transaction_status array' => ['transaction_status', ['settlement']],
+    'transaction_status empty string' => ['transaction_status', ''],
+    'gross_amount array' => ['gross_amount', ['25000.00']],
+    'gross_amount object map' => ['gross_amount', ['amount' => '25000.00']],
+    'gross_amount boolean true' => ['gross_amount', true],
+    'gross_amount boolean false' => ['gross_amount', false],
+    'gross_amount negative' => ['gross_amount', '-25000.00'],
+    'gross_amount scientific' => ['gross_amount', '2.5e4'],
+]);
