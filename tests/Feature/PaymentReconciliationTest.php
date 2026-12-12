@@ -600,3 +600,131 @@ it('MidtransSnapClient::getSnapToken mengisolasi dan memulihkan seluruh Config S
         Config::$curlOptions = $previousCurlOptions;
     }
 });
+
+it('rekonsiliasi pending menyinkronkan metadata payment snap_uncertain dan requesting_snap tanpa mengubah status atau dispatch job', function (string $initialProviderStatus) {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture("ORD-RECON-META-{$initialProviderStatus}", 38000);
+    $payment->update([
+        'provider_status' => $initialProviderStatus,
+        'midtrans_transaction_id' => null,
+        'payment_method' => null,
+    ]);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($payment) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->once()
+            ->with($payment->midtrans_order_id)
+            ->andReturn(buildMidtransStatusResponse(
+                orderId: $payment->midtrans_order_id,
+                grossAmount: '38000.00',
+                transactionStatus: 'pending',
+                fraudStatus: null,
+                currency: 'IDR',
+                transactionId: 'midtrans-pend-meta-1'
+            ));
+    });
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->assertSuccessful();
+
+    $freshPayment = $payment->fresh();
+    expect($freshPayment->status)->toBe(PaymentStatus::PENDING)
+        ->and($freshPayment->provider_status)->toBe('pending')
+        ->and($freshPayment->midtrans_transaction_id)->toBe('midtrans-pend-meta-1')
+        ->and($freshPayment->payment_method)->toBe('qris')
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+})->with([
+    'snap_uncertain' => ['snap_uncertain'],
+    'requesting_snap' => ['requesting_snap'],
+]);
+
+it('rekonsiliasi payment PAID dengan order expired atau failed mengembalikan late_settlement_requires_review dan command gagal', function (string $orderStatus) {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture(
+        "ORD-RECON-LATE-{$orderStatus}",
+        38000,
+        $orderStatus,
+        PaymentStatus::PAID
+    );
+    $payment->update([
+        'provider_status' => 'settlement',
+        'midtrans_transaction_id' => 'tx-recon-late-1',
+        'paid_at' => now()->subMinutes(10),
+    ]);
+
+    $topUpTx = TopUpTransaction::create([
+        'order_id' => $order->id,
+        'provider' => 'mock',
+        'idempotency_key' => "TOPUP-{$order->order_number}",
+        'status' => 'failed',
+        'attempt_count' => 1,
+        'submitted_at' => now()->subMinutes(8),
+        'reconciliation_required' => true,
+    ]);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($payment) {
+        $mock->shouldReceive('getTransactionStatus')
+            ->twice()
+            ->with($payment->midtrans_order_id)
+            ->andReturn(buildMidtransStatusResponse(
+                orderId: $payment->midtrans_order_id,
+                grossAmount: '38000.00',
+                transactionStatus: 'settlement',
+                fraudStatus: 'accept',
+                currency: 'IDR',
+                transactionId: 'tx-recon-late-1'
+            ));
+    });
+
+    $result = app(PaymentReconciliationService::class)->reconcile(paymentId: $payment->id);
+    expect($result['outcome'])->toBe('late_settlement_requires_review');
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->expectsOutputToContain('late_settlement_requires_review')
+        ->assertFailed();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe($orderStatus)
+        ->and($topUpTx->fresh()->reconciliation_required)->toBeTrue();
+
+    Queue::assertNothingPushed();
+})->with([
+    'expired order' => ['expired'],
+    'failed order' => ['failed'],
+]);
+
+it('rekonsiliasi payment PAID dengan order paid, processing, atau success tetap mengembalikan already_reconciled dan command sukses', function (string $orderStatus) {
+    Queue::fake();
+    [$order, $payment] = createReconciliationFixture(
+        "ORD-RECON-PAID-{$orderStatus}",
+        38000,
+        $orderStatus,
+        PaymentStatus::PAID
+    );
+    $payment->update([
+        'provider_status' => 'settlement',
+        'paid_at' => now()->subMinutes(5),
+    ]);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldNotReceive('getTransactionStatus');
+    });
+
+    $result = app(PaymentReconciliationService::class)->reconcile(paymentId: $payment->id);
+    expect($result['outcome'])->toBe('already_reconciled');
+
+    $this->artisan('payments:reconcile', ['--payment' => (string) $payment->id])
+        ->expectsOutputToContain('already_reconciled')
+        ->assertSuccessful();
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe($orderStatus);
+
+    Queue::assertNothingPushed();
+})->with([
+    'paid order' => ['paid'],
+    'processing order' => ['processing'],
+    'success order' => ['success'],
+]);

@@ -300,6 +300,36 @@ class PaymentWebhookService
                 : null;
 
             if ($payment->status === $targetStatus) {
+                if ($targetStatus === PaymentStatus::PAID && ! in_array($order->status, ['paid', 'processing', 'success'], true)) {
+                    Log::warning('Settlement received for PAID payment while order remains non-paid; manual review required', [
+                        'payment_id' => $payment->id,
+                        'order_id' => $order->id,
+                        'order_status' => $order->status,
+                        'webhook_log_id' => $log?->id,
+                    ]);
+
+                    $this->markWebhookLogProcessed($log);
+
+                    return $this->buildResult(
+                        outcome: 'late_settlement_requires_review',
+                        payment: $payment,
+                        order: $order,
+                        previousPaymentStatus: $previousPaymentStatus,
+                        previousOrderStatus: $previousOrderStatus,
+                        providerStatus: $transactionStatus,
+                        reason: 'Payment sudah berstatus paid, tetapi order masih berstatus non-paid dan membutuhkan penanganan manual.'
+                    );
+                }
+
+                if ($targetStatus === PaymentStatus::PENDING) {
+                    $payment = $this->syncPendingMetadata(
+                        payment: $payment,
+                        transactionStatus: $transactionStatus,
+                        incomingTransactionId: $incomingTransactionId,
+                        incomingPaymentType: $incomingPaymentType,
+                    );
+                }
+
                 $this->markWebhookLogProcessed($log);
 
                 return $this->buildResult(
@@ -424,6 +454,35 @@ class PaymentWebhookService
                 reason: $reason
             );
         });
+    }
+
+    private function syncPendingMetadata(
+        Payment $payment,
+        string $transactionStatus,
+        ?string $incomingTransactionId,
+        ?string $incomingPaymentType
+    ): Payment {
+        $updates = [];
+
+        if ($transactionStatus !== '' && $payment->provider_status !== $transactionStatus) {
+            $updates['provider_status'] = $transactionStatus;
+        }
+
+        if ($payment->midtrans_transaction_id === null && $incomingTransactionId !== null) {
+            $updates['midtrans_transaction_id'] = $incomingTransactionId;
+        }
+
+        if ($payment->payment_method === null && $incomingPaymentType !== null) {
+            $updates['payment_method'] = $incomingPaymentType;
+        }
+
+        if ($updates === []) {
+            return $payment;
+        }
+
+        $payment->update($updates);
+
+        return $payment->fresh();
     }
 
     private function markWebhookLogProcessed(?PaymentWebhookLog $log): void

@@ -674,3 +674,128 @@ it('tetap mengembalikan HTTP 200 untuk duplicate, invalid_transition, late_settl
 
     Queue::assertNothingPushed();
 });
+
+it('webhook pending menyinkronkan metadata pada payment snap_uncertain dan requesting_snap tanpa menimpa metadata valid', function (string $initialProviderStatus) {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment("ORD-PEND-SYNC-{$initialProviderStatus}", 30000);
+    $payment->update([
+        'provider_status' => $initialProviderStatus,
+        'midtrans_transaction_id' => null,
+        'payment_method' => null,
+    ]);
+
+    $firstPayload = buildWebhookPayload($order->order_number, '30000.00', 'pending');
+    $firstPayload['transaction_id'] = 'tx-pending-sync-001';
+    $firstPayload['payment_type'] = 'qris';
+
+    $this->postJson('/api/webhooks/payment', $firstPayload)->assertStatus(200);
+
+    $freshPayment = $payment->fresh();
+    expect($freshPayment->status)->toBe(PaymentStatus::PENDING)
+        ->and($freshPayment->provider_status)->toBe('pending')
+        ->and($freshPayment->midtrans_transaction_id)->toBe('tx-pending-sync-001')
+        ->and($freshPayment->payment_method)->toBe('qris')
+        ->and($order->fresh()->status)->toBe('pending');
+
+    // Duplicate pending webhook with empty/null payment_type and missing transaction_id must not overwrite valid metadata
+    $repeatPayload = buildWebhookPayload($order->order_number, '30000.00', 'pending');
+    unset($repeatPayload['transaction_id']);
+    $repeatPayload['payment_type'] = '';
+
+    $this->postJson('/api/webhooks/payment', $repeatPayload)->assertStatus(200);
+
+    $afterRepeat = $payment->fresh();
+    expect($afterRepeat->status)->toBe(PaymentStatus::PENDING)
+        ->and($afterRepeat->provider_status)->toBe('pending')
+        ->and($afterRepeat->midtrans_transaction_id)->toBe('tx-pending-sync-001')
+        ->and($afterRepeat->payment_method)->toBe('qris')
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+})->with([
+    'snap_uncertain' => ['snap_uncertain'],
+    'requesting_snap' => ['requesting_snap'],
+]);
+
+it('settlement ulang pada payment PAID dengan order expired atau failed mengembalikan late_settlement_requires_review tanpa mutasi atau dispatch job', function (string $orderStatus) {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment("ORD-PAID-LATE-{$orderStatus}", 35000);
+    $order->update(['status' => $orderStatus]);
+    $payment->update([
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'midtrans_transaction_id' => 'tx-paid-late-001',
+        'paid_at' => now()->subMinutes(10),
+    ]);
+
+    $topUpTx = TopUpTransaction::create([
+        'order_id' => $order->id,
+        'provider' => 'mock',
+        'idempotency_key' => "TOPUP-{$order->order_number}",
+        'status' => 'failed',
+        'attempt_count' => 1,
+        'submitted_at' => now()->subMinutes(9),
+        'reconciliation_required' => true,
+    ]);
+
+    $payload = buildWebhookPayload($order->order_number, '35000.00', 'settlement');
+    $payload['transaction_id'] = 'tx-paid-late-001';
+
+    $log = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $payload,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $result = app(PaymentWebhookService::class)->applyStatusPayload($payload, $log);
+    expect($result['outcome'])->toBe('late_settlement_requires_review');
+
+    // HTTP webhook endpoint still acknowledges safely with 200 without creating jobs or clearing flags
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe($orderStatus)
+        ->and($topUpTx->fresh()->reconciliation_required)->toBeTrue()
+        ->and($log->fresh()->processed)->toBeTrue();
+
+    Queue::assertNothingPushed();
+})->with([
+    'expired order' => ['expired'],
+    'failed order' => ['failed'],
+]);
+
+it('settlement ulang pada payment PAID dengan order paid, processing, atau success tetap menghasilkan duplicate secara idempotent', function (string $orderStatus) {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment("ORD-PAID-SYNC-{$orderStatus}", 35000);
+    $order->update(['status' => $orderStatus]);
+    $payment->update([
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'midtrans_transaction_id' => 'tx-paid-sync-001',
+        'paid_at' => now()->subMinutes(5),
+    ]);
+
+    $payload = buildWebhookPayload($order->order_number, '35000.00', 'settlement');
+    $payload['transaction_id'] = 'tx-paid-sync-001';
+
+    $log = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $payload,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $result = app(PaymentWebhookService::class)->applyStatusPayload($payload, $log);
+
+    expect($result['outcome'])->toBe('duplicate')
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe($orderStatus)
+        ->and($log->fresh()->processed)->toBeTrue();
+
+    Queue::assertNothingPushed();
+})->with([
+    'paid order' => ['paid'],
+    'processing order' => ['processing'],
+    'success order' => ['success'],
+]);
