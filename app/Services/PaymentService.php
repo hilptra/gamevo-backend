@@ -8,9 +8,11 @@ use App\Exceptions\PaymentInFlightException;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Services\Midtrans\MidtransSnapClient;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class PaymentService
 {
@@ -25,90 +27,130 @@ class PaymentService
      */
     public function createPayment(Order $order): array
     {
-        $preparation = DB::transaction(function () use ($order) {
-            /** @var Order $lockedOrder */
-            $lockedOrder = Order::with('user')
-                ->whereKey($order->id)
-                ->lockForUpdate()
-                ->firstOrFail();
+        try {
+            $preparation = DB::transaction(function () use ($order): array {
+                /** @var Order $lockedOrder */
+                $lockedOrder = Order::with('user')
+                    ->whereKey($order->id)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-            if (in_array($lockedOrder->status, ['paid', 'processing', 'success'], true)) {
-                throw ValidationException::withMessages([
-                    'order_id' => ['Order ini sudah dibayar.'],
-                ]);
-            }
-
-            /** @var Payment|null $activePayment */
-            $activePayment = $lockedOrder->activePayment()->lockForUpdate()->first();
-
-            if ($activePayment) {
-                if ($activePayment->status !== PaymentStatus::PENDING) {
+                if (in_array($lockedOrder->status, ['paid', 'processing', 'success'], true)) {
                     throw ValidationException::withMessages([
-                        'order_id' => ['Order ini sudah memiliki pembayaran aktif.'],
+                        'order_id' => ['Order ini sudah dibayar.'],
                     ]);
                 }
 
-                if ($activePayment->hasValidSnapToken()) {
+                /** @var Payment|null $activePayment */
+                $activePayment = $lockedOrder->activePayment()->lockForUpdate()->first();
+
+                if ($activePayment) {
+                    if ($activePayment->status !== PaymentStatus::PENDING) {
+                        throw ValidationException::withMessages([
+                            'order_id' => ['Order ini sudah memiliki pembayaran aktif.'],
+                        ]);
+                    }
+
+                    if ($activePayment->hasValidSnapToken()) {
+                        return [
+                            'reused' => true,
+                            'payment' => $activePayment,
+                            'order' => $lockedOrder,
+                        ];
+                    }
+
+                    if ($activePayment->isSnapRequestInFlight()) {
+                        return [
+                            'action' => 'in_flight',
+                            'message' => 'Pembayaran sedang diproses. Silakan coba lagi beberapa saat.',
+                        ];
+                    }
+
+                    if ($activePayment->isSnapRequestUncertain()) {
+                        if ($activePayment->provider_status !== 'snap_uncertain') {
+                            $activePayment->update(['provider_status' => 'snap_uncertain']);
+                        }
+
+                        return [
+                            'action' => 'in_flight',
+                            'message' => 'Status permintaan pembayaran sebelumnya belum pasti. Silakan periksa status pembayaran atau coba lagi beberapa saat.',
+                        ];
+                    }
+
+                    if ($activePayment->isSnapTokenExpired()) {
+                        $activePayment->update([
+                            'status' => PaymentStatus::EXPIRED,
+                            'provider_status' => $activePayment->provider_status ?? 'expired',
+                        ]);
+                    } else {
+                        if ($activePayment->provider_status !== 'snap_uncertain') {
+                            $activePayment->update(['provider_status' => 'snap_uncertain']);
+                        }
+
+                        return [
+                            'action' => 'in_flight',
+                            'message' => 'Status permintaan pembayaran sebelumnya belum pasti. Silakan periksa status pembayaran atau coba lagi beberapa saat.',
+                        ];
+                    }
+                }
+
+                if (in_array($lockedOrder->status, ['expired', 'failed'], true)) {
+                    $lockedOrder->update(['status' => 'pending']);
+                }
+
+                /** @var Payment|null $latestPayment */
+                $latestPayment = $lockedOrder->payments()
+                    ->orderByDesc('attempt_number')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($latestPayment && $latestPayment->isSafeToRetrySnapCreation()) {
+                    $latestPayment->update([
+                        'amount' => $lockedOrder->price_snapshot,
+                        'status' => PaymentStatus::PENDING,
+                        'provider_status' => 'requesting_snap',
+                        'snap_requested_at' => now(),
+                        'snap_token' => null,
+                        'snap_expires_at' => null,
+                    ]);
+
                     return [
-                        'reused' => true,
-                        'payment' => $activePayment,
+                        'reused' => false,
+                        'payment' => $latestPayment->fresh(),
                         'order' => $lockedOrder,
                     ];
                 }
 
-                if ($activePayment->isSnapRequestInFlight()) {
-                    throw new PaymentInFlightException(
-                        'Pembayaran sedang diproses. Silakan coba lagi beberapa saat.'
-                    );
-                }
+                $attemptNumber = $latestPayment ? ($latestPayment->attempt_number + 1) : 1;
+                $midtransOrderId = $attemptNumber === 1
+                    ? $lockedOrder->order_number
+                    : "{$lockedOrder->order_number}-{$attemptNumber}";
 
-                if ($activePayment->isSnapRequestUncertain()) {
-                    if ($activePayment->provider_status !== 'snap_uncertain') {
-                        $activePayment->update(['provider_status' => 'snap_uncertain']);
-                    }
+                $payment = Payment::create([
+                    'order_id' => $lockedOrder->id,
+                    'attempt_number' => $attemptNumber,
+                    'midtrans_order_id' => $midtransOrderId,
+                    'amount' => $lockedOrder->price_snapshot,
+                    'status' => PaymentStatus::PENDING,
+                    'provider_status' => 'requesting_snap',
+                    'snap_requested_at' => now(),
+                ]);
 
-                    throw new PaymentInFlightException(
-                        'Status permintaan pembayaran sebelumnya belum pasti. Silakan periksa status pembayaran atau coba lagi beberapa saat.'
-                    );
-                }
+                return [
+                    'reused' => false,
+                    'payment' => $payment,
+                    'order' => $lockedOrder,
+                ];
+            });
+        } catch (UniqueConstraintViolationException) {
+            throw new PaymentInFlightException(
+                'Pembayaran sedang diproses. Silakan coba lagi beberapa saat.'
+            );
+        }
 
-                if ($activePayment->isSnapTokenExpired()) {
-                    $activePayment->update([
-                        'status' => PaymentStatus::EXPIRED,
-                        'provider_status' => $activePayment->provider_status ?? 'expired',
-                    ]);
-                } else {
-                    throw new PaymentInFlightException(
-                        'Pembayaran sedang diproses. Silakan coba lagi beberapa saat.'
-                    );
-                }
-            }
-
-            if (in_array($lockedOrder->status, ['expired', 'failed'], true)) {
-                $lockedOrder->update(['status' => 'pending']);
-            }
-
-            $attemptNumber = ((int) $lockedOrder->payments()->max('attempt_number')) + 1;
-            $midtransOrderId = $attemptNumber === 1
-                ? $lockedOrder->order_number
-                : "{$lockedOrder->order_number}-{$attemptNumber}";
-
-            $payment = Payment::create([
-                'order_id' => $lockedOrder->id,
-                'attempt_number' => $attemptNumber,
-                'midtrans_order_id' => $midtransOrderId,
-                'amount' => $lockedOrder->price_snapshot,
-                'status' => PaymentStatus::PENDING,
-                'provider_status' => 'requesting_snap',
-                'snap_requested_at' => now(),
-            ]);
-
-            return [
-                'reused' => false,
-                'payment' => $payment,
-                'order' => $lockedOrder,
-            ];
-        });
+        if (($preparation['action'] ?? null) === 'in_flight') {
+            throw new PaymentInFlightException((string) $preparation['message']);
+        }
 
         /** @var Payment $payment */
         $payment = $preparation['payment'];
@@ -126,14 +168,29 @@ class PaymentService
         $params = $this->buildSnapParams($lockedOrder, $payment);
 
         try {
-            $snapToken = $this->snapClient->getSnapToken($params);
-        } catch (\Throwable $e) {
+            // Execute external Midtrans HTTP request strictly outside any DB transaction.
+            $rawSnapToken = $this->snapClient->getSnapToken($params);
+            $snapToken = trim($rawSnapToken);
+
+            if ($snapToken === '') {
+                throw new PaymentGatewayException('Respons Snap Token dari Midtrans kosong atau tidak valid.');
+            }
+        } catch (Throwable $e) {
             $isUncertain = $this->isUncertainGatewayFailure($e);
 
-            $payment->update([
-                'status' => $isUncertain ? PaymentStatus::PENDING : PaymentStatus::FAILED,
-                'provider_status' => $isUncertain ? 'snap_uncertain' : 'gateway_error',
-            ]);
+            $outcome = $this->finalizeFailedSnapAttempt($lockedOrder->id, $payment->id, $isUncertain);
+
+            if ($outcome === 'already_paid') {
+                Log::info('Midtrans Snap call failed after payment already transitioned to PAID', [
+                    'order_id' => $lockedOrder->id,
+                    'payment_id' => $payment->id,
+                    'midtrans_order_id' => $payment->midtrans_order_id,
+                ]);
+
+                throw ValidationException::withMessages([
+                    'order_id' => ['Order ini sudah dibayar.'],
+                ]);
+            }
 
             Log::error('Midtrans Snap token creation failed', [
                 'order_id' => $lockedOrder->id,
@@ -146,24 +203,124 @@ class PaymentService
             throw new PaymentGatewayException('Gagal menghubungi gateway pembayaran. Silakan coba lagi.');
         }
 
-        $payment->update([
-            'snap_token' => $snapToken,
-            'snap_expires_at' => now()->addHours(24),
-            'provider_status' => 'pending',
-        ]);
+        $finalizedPayment = $this->finalizeSuccessfulSnapAttempt($lockedOrder->id, $payment->id, $snapToken);
 
         return [
-            'payment' => $payment->fresh(),
+            'payment' => $finalizedPayment,
             'snap_token' => $snapToken,
             'reused' => false,
         ];
     }
 
-    private function isUncertainGatewayFailure(\Throwable $e): bool
+    private function finalizeSuccessfulSnapAttempt(int $orderId, int $paymentId, string $snapToken): Payment
     {
+        return DB::transaction(function () use ($orderId, $paymentId, $snapToken): Payment {
+            /** @var Order|null $lockedOrder */
+            $lockedOrder = Order::whereKey($orderId)->lockForUpdate()->first();
+            /** @var Payment|null $lockedPayment */
+            $lockedPayment = Payment::whereKey($paymentId)->lockForUpdate()->firstOrFail();
+
+            if (
+                $lockedPayment->status === PaymentStatus::PAID
+                || ($lockedOrder && in_array($lockedOrder->status, ['paid', 'processing', 'success'], true))
+            ) {
+                throw ValidationException::withMessages([
+                    'order_id' => ['Order ini sudah dibayar.'],
+                ]);
+            }
+
+            if ($lockedPayment->status !== PaymentStatus::PENDING) {
+                throw new PaymentGatewayException(
+                    'Status pembayaran telah berubah sebelum Snap token disimpan. Silakan muat ulang status pembayaran.'
+                );
+            }
+
+            $lockedPayment->update([
+                'snap_token' => $snapToken,
+                'snap_expires_at' => now()->addHours(24),
+                'provider_status' => 'pending',
+            ]);
+
+            return $lockedPayment->fresh();
+        });
+    }
+
+    private function finalizeFailedSnapAttempt(int $orderId, int $paymentId, bool $isUncertain): string
+    {
+        return DB::transaction(function () use ($orderId, $paymentId, $isUncertain): string {
+            /** @var Order|null $lockedOrder */
+            $lockedOrder = Order::whereKey($orderId)->lockForUpdate()->first();
+            /** @var Payment|null $lockedPayment */
+            $lockedPayment = Payment::whereKey($paymentId)->lockForUpdate()->first();
+
+            if (! $lockedPayment) {
+                return 'not_found';
+            }
+
+            if (
+                $lockedPayment->status === PaymentStatus::PAID
+                || ($lockedOrder && in_array($lockedOrder->status, ['paid', 'processing', 'success'], true))
+            ) {
+                return 'already_paid';
+            }
+
+            if (
+                $lockedPayment->status !== PaymentStatus::PENDING
+                || filled($lockedPayment->snap_token)
+            ) {
+                return 'unchanged';
+            }
+
+            $lockedPayment->update([
+                'status' => $isUncertain ? PaymentStatus::PENDING : PaymentStatus::FAILED,
+                'provider_status' => $isUncertain ? 'snap_uncertain' : 'gateway_error',
+            ]);
+
+            return 'updated';
+        });
+    }
+
+    private function isUncertainGatewayFailure(Throwable $e): bool
+    {
+        if ($e instanceof PaymentInFlightException) {
+            return true;
+        }
+
+        $code = (int) $e->getCode();
+        if (in_array($code, [6, 7, 28, 35, 52, 55, 56], true) || ($code >= 500 && $code < 600)) {
+            return true;
+        }
+
         $message = strtolower($e->getMessage());
 
-        foreach (['timed out', 'timeout', 'curl error 28', 'connection refused', 'could not resolve', 'network'] as $needle) {
+        $uncertainNeedles = [
+            'timed out',
+            'timeout',
+            'curl error',
+            'connection refused',
+            'connection reset',
+            'reset by peer',
+            'recv failure',
+            'empty reply',
+            'broken pipe',
+            'could not resolve',
+            'failed to connect',
+            'network',
+            'ssl',
+            'eof',
+            'incomplete',
+            'kosong',
+            'tidak valid',
+            'invalid json',
+            'http status code: 5',
+            '"status_code":"5',
+            '"status_code": "5',
+            'order_id sudah digunakan',
+            'order_id has already been taken',
+            'already been taken',
+        ];
+
+        foreach ($uncertainNeedles as $needle) {
             if (str_contains($message, $needle)) {
                 return true;
             }
