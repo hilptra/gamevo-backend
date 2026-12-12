@@ -157,7 +157,13 @@ class TopUpRecoveryService
             throw $e;
         } catch (Throwable $e) {
             $updated = DB::transaction(function () use ($lockedOrder, $transactionId, $e): array {
+                /** @var Order|null $order */
                 $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+                $payments = Payment::where('order_id', $lockedOrder->id)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+                /** @var TopUpTransaction|null $transaction */
                 $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
 
                 if ($transaction) {
@@ -172,16 +178,35 @@ class TopUpRecoveryService
                     ]);
                 }
 
+                $refundedPayment = $payments->first(
+                    fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED
+                );
+
+                if ($order && $transaction && $refundedPayment) {
+                    $this->logRefundDuringFinalization(
+                        order: $order,
+                        refundedPayment: $refundedPayment,
+                        transaction: $transaction,
+                        message: 'Top-up recovery provider call failed after payment transitioned to REFUNDED; manual review required',
+                    );
+                }
+
                 return [
                     'order' => $order?->fresh(),
                     'transaction' => $transaction?->fresh(),
+                    'refunded_payment' => $refundedPayment,
+                    'payments' => $payments,
                 ];
             });
+
+            $finalPaymentStatus = $this->resolveCurrentPaymentStatus($updated['payments'], $paymentStatus);
 
             Log::error('Top-up recovery provider call failed with uncertain outcome; reconciliation required', [
                 'order_id' => $lockedOrder->id,
                 'order_number' => $lockedOrder->order_number,
+                'payment_id' => $updated['refunded_payment']?->id,
                 'transaction_id' => $transactionId,
+                'payment_refunded' => $updated['refunded_payment'] !== null,
                 'error' => $e->getMessage(),
             ]);
 
@@ -190,7 +215,7 @@ class TopUpRecoveryService
                 accepted: true,
                 order: $updated['order'],
                 transaction: $updated['transaction'],
-                paymentStatus: $paymentStatus,
+                paymentStatus: $finalPaymentStatus,
                 previousOrderStatus: $previousOrderStatus,
                 previousTopUpStatus: $previousTopUpStatus,
                 reason: 'Pemanggilan provider mengalami gangguan atau timeout. Transaksi ditandai reconciling (reconciliation_required = true) dan diblokir dari retry otomatis.'
@@ -210,6 +235,10 @@ class TopUpRecoveryService
         ): array {
             /** @var Order|null $order */
             $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+            $payments = Payment::where('order_id', $lockedOrder->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
             /** @var TopUpTransaction|null $transaction */
             $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
 
@@ -222,21 +251,36 @@ class TopUpRecoveryService
                 );
             }
 
+            $refundedPayment = $payments->first(
+                fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED
+            );
+            $isRefunded = $refundedPayment !== null;
+            $finalPaymentStatus = $this->resolveCurrentPaymentStatus($payments, $paymentStatus);
+
             if ($providerStatus === 'success') {
                 $transaction->update([
                     'status' => 'success',
-                    'reconciliation_required' => false,
+                    'reconciliation_required' => $isRefunded,
                     'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
                     'response_payload' => $result['response_payload'] ?? null,
                 ]);
                 $order->update(['status' => 'success']);
+
+                if ($refundedPayment) {
+                    $this->logRefundDuringFinalization(
+                        order: $order,
+                        refundedPayment: $refundedPayment,
+                        transaction: $transaction,
+                        message: 'Top-up recovery succeeded on provider after payment transitioned to REFUNDED; manual review required',
+                    );
+                }
 
                 return $this->buildResult(
                     outcome: 'recovered',
                     accepted: true,
                     order: $order->fresh(),
                     transaction: $transaction->fresh(),
-                    paymentStatus: $paymentStatus,
+                    paymentStatus: $finalPaymentStatus,
                     previousOrderStatus: $previousOrderStatus,
                     previousTopUpStatus: $previousTopUpStatus,
                     reason: 'Top-up berhasil dipulihkan dan diselesaikan.'
@@ -246,18 +290,27 @@ class TopUpRecoveryService
             if ($providerStatus === 'failed') {
                 $transaction->update([
                     'status' => 'failed',
-                    'reconciliation_required' => false,
+                    'reconciliation_required' => $isRefunded,
                     'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
                     'response_payload' => $result['response_payload'] ?? null,
                 ]);
                 $order->update(['status' => 'failed']);
+
+                if ($refundedPayment) {
+                    $this->logRefundDuringFinalization(
+                        order: $order,
+                        refundedPayment: $refundedPayment,
+                        transaction: $transaction,
+                        message: 'Top-up recovery failed on provider after payment transitioned to REFUNDED; manual review required',
+                    );
+                }
 
                 return $this->buildResult(
                     outcome: 'provider_failed',
                     accepted: true,
                     order: $order->fresh(),
                     transaction: $transaction->fresh(),
-                    paymentStatus: $paymentStatus,
+                    paymentStatus: $finalPaymentStatus,
                     previousOrderStatus: $previousOrderStatus,
                     previousTopUpStatus: $previousTopUpStatus,
                     reason: 'Pemulihan dijalankan, tetapi provider mengembalikan kegagalan definitif.'
@@ -271,12 +324,21 @@ class TopUpRecoveryService
                 'response_payload' => $result['response_payload'] ?? null,
             ]);
 
+            if ($refundedPayment) {
+                $this->logRefundDuringFinalization(
+                    order: $order,
+                    refundedPayment: $refundedPayment,
+                    transaction: $transaction,
+                    message: 'Top-up recovery provider outcome still pending while payment transitioned to REFUNDED; manual review required',
+                );
+            }
+
             return $this->buildResult(
                 outcome: 'provider_reconciling',
                 accepted: true,
                 order: $order->fresh(),
                 transaction: $transaction->fresh(),
-                paymentStatus: $paymentStatus,
+                paymentStatus: $finalPaymentStatus,
                 previousOrderStatus: $previousOrderStatus,
                 previousTopUpStatus: $previousTopUpStatus,
                 reason: 'Provider mengembalikan status pending/tidak final. Transaksi ditandai reconciling (reconciliation_required = true).'
@@ -523,6 +585,45 @@ class TopUpRecoveryService
         }
 
         return $payload;
+    }
+
+    /**
+     * @param  Collection<int, Payment>  $payments
+     */
+    private function resolveCurrentPaymentStatus(Collection $payments, string $fallbackStatus): string
+    {
+        $refunded = $payments->first(fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED);
+        if ($refunded !== null) {
+            return PaymentStatus::REFUNDED->value;
+        }
+
+        $latest = $payments->sortByDesc('attempt_number')->first();
+        if ($latest?->status instanceof PaymentStatus) {
+            return $latest->status->value;
+        }
+
+        if ($latest?->status !== null) {
+            return (string) $latest->status;
+        }
+
+        return $fallbackStatus;
+    }
+
+    private function logRefundDuringFinalization(
+        Order $order,
+        Payment $refundedPayment,
+        TopUpTransaction $transaction,
+        string $message
+    ): void {
+        Log::warning($message, [
+            'order_id' => $order->id,
+            'order_number' => $order->order_number,
+            'payment_id' => $refundedPayment->id,
+            'midtrans_order_id' => $refundedPayment->midtrans_order_id,
+            'transaction_id' => $transaction->id,
+            'top_up_status' => $transaction->status,
+            'reconciliation_required' => $transaction->reconciliation_required,
+        ]);
     }
 
     /**

@@ -5,12 +5,15 @@ use App\Jobs\ProcessTopUp;
 use App\Models\Game;
 use App\Models\Order;
 use App\Models\Payment;
+use App\Models\PaymentWebhookLog;
 use App\Models\Product;
 use App\Models\TopUpTransaction;
 use App\Models\User;
+use App\Services\PaymentWebhookService;
 use App\Services\TopUp\MockTopUpProvider;
 use App\Services\TopUp\TopUpProviderInterface;
 use App\Services\TopUp\TopUpRecoveryService;
+use Illuminate\Support\Facades\Log;
 
 function createTopUpRecoveryFixture(
     string $orderNumber = 'ORD-RECOVER-001',
@@ -532,4 +535,237 @@ it('memvalidasi opsi --order dan order yang tidak ditemukan pada Artisan command
     $this->artisan('topups:recover', ['--order' => 'ORD-DOES-NOT-EXIST'])
         ->expectsOutputToContain('order_not_found')
         ->assertFailed();
+});
+
+function simulateMidflightRefundWebhook(Order $order, string $transactionId): string
+{
+    $payload = [
+        'order_id' => $order->order_number,
+        'status_code' => '200',
+        'gross_amount' => '38000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'refund',
+        'transaction_id' => $transactionId,
+        'payment_type' => 'qris',
+    ];
+
+    $log = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $payload,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    return app(PaymentWebhookService::class)->process($payload, $log);
+}
+
+it('mempertahankan reconciliation_required true dan status payment REFUNDED ketika provider recovery sukses di tengah refund webhook', function () {
+    Log::spy();
+
+    [$order, $payment] = createTopUpRecoveryFixture('ORD-REC-REFUND-SUC', 'failed', PaymentStatus::PAID);
+
+    TopUpTransaction::create([
+        'order_id' => $order->id,
+        'provider' => 'mock',
+        'provider_reference_id' => 'MOCK-FAIL-PREV-SUC',
+        'idempotency_key' => "TOPUP-{$order->order_number}",
+        'status' => 'failed',
+        'response_payload' => ['message' => 'Top up gagal, saldo provider tidak mencukupi.'],
+        'attempt_count' => 1,
+        'submitted_at' => now()->subMinutes(5),
+        'reconciliation_required' => false,
+    ]);
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use ($order) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->andReturnUsing(function () use ($order): array {
+                $outcome = simulateMidflightRefundWebhook($order, 'midtrans-rec-refund-suc-1');
+                expect($outcome)->toBe('refund_requires_review');
+
+                return [
+                    'status' => 'success',
+                    'provider_reference_id' => 'MOCK-REC-REFUND-SUC',
+                    'response_payload' => ['message' => 'Top up berhasil diproses.'],
+                ];
+            });
+    });
+
+    $result = app(TopUpRecoveryService::class)->recover($order->order_number);
+
+    $transaction = TopUpTransaction::where('order_id', $order->id)->first();
+
+    expect($result['outcome'])->toBe('recovered')
+        ->and($result['accepted'])->toBeTrue()
+        ->and($result['payment_status'])->toBe(PaymentStatus::REFUNDED->value)
+        ->and($result['reconciliation_required'])->toBeTrue()
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($order->fresh()->status)->toBe('success')
+        ->and($transaction->status)->toBe('success')
+        ->and($transaction->reconciliation_required)->toBeTrue()
+        ->and($transaction->provider_reference_id)->toBe('MOCK-REC-REFUND-SUC')
+        ->and($transaction->attempt_count)->toBe(2);
+
+    Log::shouldHaveReceived('warning')
+        ->withArgs(fn (string $message, array $context): bool => $message === 'Top-up recovery succeeded on provider after payment transitioned to REFUNDED; manual review required'
+            && ($context['order_id'] ?? null) === $order->id
+            && ($context['payment_id'] ?? null) === $payment->id
+            && ($context['transaction_id'] ?? null) === $transaction->id
+            && ($context['top_up_status'] ?? null) === 'success'
+            && ($context['reconciliation_required'] ?? null) === true)
+        ->once();
+
+    // Subsequent recovery and delayed ProcessTopUp must not call provider or clear reconciliation_required.
+    $secondResult = app(TopUpRecoveryService::class)->recover($order->order_number);
+    (new ProcessTopUp($order->fresh()))->handle(app(TopUpProviderInterface::class));
+
+    expect($secondResult['outcome'])->toBe('payment_not_paid')
+        ->and($secondResult['accepted'])->toBeFalse()
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($transaction->fresh()->reconciliation_required)->toBeTrue();
+});
+
+it('mempertahankan reconciliation_required true dan status payment REFUNDED ketika provider recovery gagal di tengah refund webhook', function () {
+    Log::spy();
+
+    [$order, $payment] = createTopUpRecoveryFixture('ORD-REC-REFUND-FAIL', 'failed', PaymentStatus::PAID);
+
+    TopUpTransaction::create([
+        'order_id' => $order->id,
+        'provider' => 'mock',
+        'provider_reference_id' => 'MOCK-FAIL-PREV-FAIL',
+        'idempotency_key' => "TOPUP-{$order->order_number}",
+        'status' => 'failed',
+        'response_payload' => ['message' => 'Top up gagal, saldo provider tidak mencukupi.'],
+        'attempt_count' => 1,
+        'submitted_at' => now()->subMinutes(5),
+        'reconciliation_required' => false,
+    ]);
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use ($order) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->andReturnUsing(function () use ($order): array {
+                $outcome = simulateMidflightRefundWebhook($order, 'midtrans-rec-refund-fail-1');
+                expect($outcome)->toBe('refund_requires_review');
+
+                return [
+                    'status' => 'failed',
+                    'provider_reference_id' => 'MOCK-REC-REFUND-FAIL',
+                    'response_payload' => ['message' => 'Top up gagal, saldo provider tidak mencukupi.'],
+                ];
+            });
+    });
+
+    $result = app(TopUpRecoveryService::class)->recover($order->order_number);
+
+    $transaction = TopUpTransaction::where('order_id', $order->id)->first();
+
+    expect($result['outcome'])->toBe('provider_failed')
+        ->and($result['accepted'])->toBeTrue()
+        ->and($result['payment_status'])->toBe(PaymentStatus::REFUNDED->value)
+        ->and($result['reconciliation_required'])->toBeTrue()
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($order->fresh()->status)->toBe('failed')
+        ->and($transaction->status)->toBe('failed')
+        ->and($transaction->reconciliation_required)->toBeTrue()
+        ->and($transaction->provider_reference_id)->toBe('MOCK-REC-REFUND-FAIL')
+        ->and($transaction->attempt_count)->toBe(2);
+
+    Log::shouldHaveReceived('warning')
+        ->withArgs(fn (string $message, array $context): bool => $message === 'Top-up recovery failed on provider after payment transitioned to REFUNDED; manual review required'
+            && ($context['order_id'] ?? null) === $order->id
+            && ($context['payment_id'] ?? null) === $payment->id
+            && ($context['transaction_id'] ?? null) === $transaction->id
+            && ($context['top_up_status'] ?? null) === 'failed'
+            && ($context['reconciliation_required'] ?? null) === true)
+        ->once();
+
+    // Subsequent recovery must be rejected without calling provider or clearing reconciliation_required.
+    $secondResult = app(TopUpRecoveryService::class)->recover($order->order_number);
+
+    expect($secondResult['outcome'])->toBe('payment_not_paid')
+        ->and($secondResult['accepted'])->toBeFalse()
+        ->and($secondResult['payment_status'])->toBe(PaymentStatus::REFUNDED->value)
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($transaction->fresh()->reconciliation_required)->toBeTrue();
+});
+
+it('mempertahankan reconciliation_required true dan mencatat peringatan refund pada cabang pending maupun exception saat recovery', function () {
+    Log::spy();
+
+    [$pendingOrder, $pendingPayment] = createTopUpRecoveryFixture('ORD-REC-REFUND-PEND', 'paid', PaymentStatus::PAID);
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use ($pendingOrder) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->andReturnUsing(function () use ($pendingOrder): array {
+                $outcome = simulateMidflightRefundWebhook($pendingOrder, 'midtrans-rec-refund-pend-1');
+                expect($outcome)->toBe('refund_requires_review');
+
+                return [
+                    'status' => 'pending',
+                    'provider_reference_id' => 'MOCK-REC-REFUND-PEND',
+                    'response_payload' => ['message' => 'processing'],
+                ];
+            });
+    });
+
+    $pendingResult = app(TopUpRecoveryService::class)->recover($pendingOrder->order_number);
+    $pendingTx = TopUpTransaction::where('order_id', $pendingOrder->id)->first();
+
+    expect($pendingResult['outcome'])->toBe('provider_reconciling')
+        ->and($pendingResult['payment_status'])->toBe(PaymentStatus::REFUNDED->value)
+        ->and($pendingResult['reconciliation_required'])->toBeTrue()
+        ->and($pendingPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($pendingOrder->fresh()->status)->toBe('processing')
+        ->and($pendingTx->status)->toBe('reconciling')
+        ->and($pendingTx->reconciliation_required)->toBeTrue();
+
+    [$exceptionOrder, $exceptionPayment] = createTopUpRecoveryFixture('ORD-REC-REFUND-ERR', 'paid', PaymentStatus::PAID);
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use ($exceptionOrder) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->andReturnUsing(function () use ($exceptionOrder): array {
+                $outcome = simulateMidflightRefundWebhook($exceptionOrder, 'midtrans-rec-refund-err-1');
+                expect($outcome)->toBe('refund_requires_review');
+
+                throw new RuntimeException('Upstream provider timeout');
+            });
+    });
+
+    $exceptionResult = app(TopUpRecoveryService::class)->recover($exceptionOrder->order_number);
+    $exceptionTx = TopUpTransaction::where('order_id', $exceptionOrder->id)->first();
+
+    expect($exceptionResult['outcome'])->toBe('provider_reconciling')
+        ->and($exceptionResult['payment_status'])->toBe(PaymentStatus::REFUNDED->value)
+        ->and($exceptionResult['reconciliation_required'])->toBeTrue()
+        ->and($exceptionPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($exceptionOrder->fresh()->status)->toBe('processing')
+        ->and($exceptionTx->status)->toBe('reconciling')
+        ->and($exceptionTx->reconciliation_required)->toBeTrue();
+
+    Log::shouldHaveReceived('warning')
+        ->withArgs(fn (string $message, array $context): bool => $message === 'Top-up recovery provider outcome still pending while payment transitioned to REFUNDED; manual review required'
+            && ($context['order_id'] ?? null) === $pendingOrder->id
+            && ($context['payment_id'] ?? null) === $pendingPayment->id
+            && ($context['transaction_id'] ?? null) === $pendingTx->id
+            && ($context['top_up_status'] ?? null) === 'reconciling'
+            && ($context['reconciliation_required'] ?? null) === true)
+        ->once();
+
+    Log::shouldHaveReceived('warning')
+        ->withArgs(fn (string $message, array $context): bool => $message === 'Top-up recovery provider call failed after payment transitioned to REFUNDED; manual review required'
+            && ($context['order_id'] ?? null) === $exceptionOrder->id
+            && ($context['payment_id'] ?? null) === $exceptionPayment->id
+            && ($context['transaction_id'] ?? null) === $exceptionTx->id
+            && ($context['top_up_status'] ?? null) === 'reconciling'
+            && ($context['reconciliation_required'] ?? null) === true)
+        ->once();
+
+    expect(app(TopUpRecoveryService::class)->recover($pendingOrder->order_number)['outcome'])->toBe('payment_not_paid')
+        ->and(app(TopUpRecoveryService::class)->recover($exceptionOrder->order_number)['outcome'])->toBe('payment_not_paid')
+        ->and($pendingTx->fresh()->reconciliation_required)->toBeTrue()
+        ->and($exceptionTx->fresh()->reconciliation_required)->toBeTrue();
 });
