@@ -5,8 +5,11 @@ use App\Jobs\ProcessTopUp;
 use App\Models\Game;
 use App\Models\Order;
 use App\Models\Payment;
+use App\Models\PaymentWebhookLog;
 use App\Models\Product;
 use App\Models\User;
+use App\Services\PaymentWebhookService;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 
 function buildWebhookPayload(
@@ -337,3 +340,138 @@ it('menolak webhook dengan currency kosong atau tidak valid tanpa mengubah statu
     'null value' => [null],
     'non-string numeric' => [123],
 ]);
+
+it('applyStatusPayload mengunci Order sebelum Payment sesuai urutan locking global', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-LOCK-ORDER-1', 25000);
+
+    $payload = buildWebhookPayload('ORD-LOCK-ORDER-1', '25000.00', 'settlement');
+    $log = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $payload,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $baselineTxLevel = DB::transactionLevel();
+    $lockedTablesOrder = [];
+
+    DB::listen(function ($query) use ($baselineTxLevel, &$lockedTablesOrder): void {
+        if ($query->connection->transactionLevel() <= $baselineTxLevel) {
+            return;
+        }
+
+        $sql = strtolower($query->sql);
+        if (! str_starts_with(ltrim($sql), 'select ')) {
+            return;
+        }
+
+        if (str_contains($sql, 'from "orders"') || str_contains($sql, 'from orders')) {
+            $lockedTablesOrder[] = ['table' => 'orders', 'sql' => $sql];
+        } elseif (str_contains($sql, 'from "payments"') || str_contains($sql, 'from payments')) {
+            $lockedTablesOrder[] = ['table' => 'payments', 'sql' => $sql];
+        }
+    });
+
+    $result = app(PaymentWebhookService::class)->applyStatusPayload($payload, $log);
+
+    expect($result['outcome'])->toBe('processed')
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe('paid')
+        ->and(count($lockedTablesOrder))->toBeGreaterThanOrEqual(2)
+        ->and($lockedTablesOrder[0]['table'])->toBe('orders')
+        ->and($lockedTablesOrder[1]['table'])->toBe('payments');
+
+    if (DB::getDriverName() === 'pgsql') {
+        $forUpdateTables = array_values(array_map(
+            fn (array $entry): string => $entry['table'],
+            array_filter(
+                $lockedTablesOrder,
+                fn (array $entry): bool => str_contains($entry['sql'], 'for update')
+            )
+        ));
+
+        expect($forUpdateTables)->toBe(['orders', 'payments']);
+    }
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
+});
+
+it('menghentikan pemrosesan webhook tanpa mutasi status apabila relasi order atau midtrans_order_id berubah sebelum lock', function () {
+    Queue::fake();
+    [$orderA, $paymentA] = createOrderWithPendingPayment('ORD-REL-RACE-A', 20000);
+    [$orderB, $paymentB] = createOrderWithPendingPayment('ORD-REL-RACE-B', 20000);
+    $paymentB->update(['status' => PaymentStatus::EXPIRED, 'provider_status' => 'expire']);
+
+    $payloadA = buildWebhookPayload('ORD-REL-RACE-A', '20000.00', 'settlement');
+    $logA = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $payloadA,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $baselineTxLevel = DB::transactionLevel();
+    $mutatedMidtransOrderId = false;
+
+    DB::listen(function ($query) use ($baselineTxLevel, $paymentA, &$mutatedMidtransOrderId): void {
+        if ($mutatedMidtransOrderId || $query->connection->transactionLevel() <= $baselineTxLevel) {
+            return;
+        }
+
+        $sql = strtolower($query->sql);
+        if (str_starts_with(ltrim($sql), 'select ') && (str_contains($sql, 'from "orders"') || str_contains($sql, 'from orders'))) {
+            $mutatedMidtransOrderId = true;
+            DB::table('payments')
+                ->where('id', $paymentA->id)
+                ->update(['midtrans_order_id' => 'ORD-REL-RACE-MODIFIED']);
+        }
+    });
+
+    $resultA = app(PaymentWebhookService::class)->applyStatusPayload($payloadA, $logA);
+
+    expect($mutatedMidtransOrderId)->toBeTrue()
+        ->and($resultA['outcome'])->toBe('order_id_mismatch')
+        ->and($orderA->fresh()->status)->toBe('pending')
+        ->and($paymentA->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($logA->fresh()->processed)->toBeFalse();
+
+    [$orderC, $paymentC] = createOrderWithPendingPayment('ORD-REL-RACE-C', 20000);
+    $payloadC = buildWebhookPayload('ORD-REL-RACE-C', '20000.00', 'settlement');
+    $logC = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $payloadC,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $mutatedOrderId = false;
+
+    DB::listen(function ($query) use ($baselineTxLevel, $paymentC, $orderB, &$mutatedOrderId): void {
+        if ($mutatedOrderId || $query->connection->transactionLevel() <= $baselineTxLevel) {
+            return;
+        }
+
+        $sql = strtolower($query->sql);
+        if (str_starts_with(ltrim($sql), 'select ') && (str_contains($sql, 'from "orders"') || str_contains($sql, 'from orders'))) {
+            $mutatedOrderId = true;
+            DB::table('payments')
+                ->where('id', $paymentC->id)
+                ->update([
+                    'order_id' => $orderB->id,
+                    'attempt_number' => 99,
+                ]);
+        }
+    });
+
+    $resultC = app(PaymentWebhookService::class)->applyStatusPayload($payloadC, $logC);
+
+    expect($mutatedOrderId)->toBeTrue()
+        ->and($resultC['outcome'])->toBe('order_id_mismatch')
+        ->and($orderC->fresh()->status)->toBe('pending')
+        ->and($orderB->fresh()->status)->toBe('pending')
+        ->and($paymentC->fresh()->status)->toBe(PaymentStatus::PENDING)
+        ->and($logC->fresh()->processed)->toBeFalse();
+
+    Queue::assertNothingPushed();
+});

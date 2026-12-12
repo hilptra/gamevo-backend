@@ -128,14 +128,37 @@ class PaymentWebhookService
             }
         }
 
-        return DB::transaction(function () use ($payload, $log, $midtransOrderId): array {
-            /** @var Payment|null $payment */
-            $payment = Payment::where('midtrans_order_id', $midtransOrderId)
+        $lookupPayment = Payment::query()
+            ->select(['id', 'order_id', 'midtrans_order_id'])
+            ->where('midtrans_order_id', $midtransOrderId)
+            ->first();
+
+        if (! $lookupPayment || $lookupPayment->order_id === null) {
+            Log::warning('Midtrans webhook received for unknown payment', [
+                'midtrans_order_id' => $midtransOrderId,
+                'webhook_log_id' => $log?->id,
+            ]);
+
+            return $this->buildResult(
+                outcome: 'payment_not_found',
+                midtransOrderId: $midtransOrderId,
+                reason: 'Payment tidak ditemukan di database lokal.'
+            );
+        }
+
+        $expectedOrderId = (int) $lookupPayment->order_id;
+        $expectedPaymentId = (int) $lookupPayment->id;
+
+        return DB::transaction(function () use ($payload, $log, $midtransOrderId, $expectedOrderId, $expectedPaymentId): array {
+            /** @var Order|null $order */
+            $order = Order::whereKey($expectedOrderId)
                 ->lockForUpdate()
                 ->first();
 
-            if (! $payment) {
-                Log::warning('Midtrans webhook received for unknown payment', [
+            if (! $order) {
+                Log::warning('Midtrans webhook order not found during locking', [
+                    'expected_order_id' => $expectedOrderId,
+                    'expected_payment_id' => $expectedPaymentId,
                     'midtrans_order_id' => $midtransOrderId,
                     'webhook_log_id' => $log?->id,
                 ]);
@@ -143,14 +166,54 @@ class PaymentWebhookService
                 return $this->buildResult(
                     outcome: 'payment_not_found',
                     midtransOrderId: $midtransOrderId,
+                    reason: 'Order terkait payment tidak ditemukan di database lokal.'
+                );
+            }
+
+            /** @var Payment|null $payment */
+            $payment = Payment::whereKey($expectedPaymentId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $payment) {
+                Log::warning('Midtrans webhook payment not found during locking', [
+                    'expected_order_id' => $expectedOrderId,
+                    'expected_payment_id' => $expectedPaymentId,
+                    'midtrans_order_id' => $midtransOrderId,
+                    'webhook_log_id' => $log?->id,
+                ]);
+
+                return $this->buildResult(
+                    outcome: 'payment_not_found',
+                    order: $order,
+                    midtransOrderId: $midtransOrderId,
                     reason: 'Payment tidak ditemukan di database lokal.'
                 );
             }
 
-            /** @var Order $order */
-            $order = Order::whereKey($payment->order_id)
-                ->lockForUpdate()
-                ->firstOrFail();
+            if (
+                (int) $payment->order_id !== (int) $order->id
+                || (int) $payment->order_id !== $expectedOrderId
+                || (string) $payment->midtrans_order_id !== $midtransOrderId
+            ) {
+                Log::warning('Midtrans webhook payment-order relation mismatch detected after locking', [
+                    'expected_order_id' => $expectedOrderId,
+                    'actual_order_id' => $payment->order_id,
+                    'expected_midtrans_order_id' => $midtransOrderId,
+                    'actual_midtrans_order_id' => $payment->midtrans_order_id,
+                    'payment_id' => $payment->id,
+                    'webhook_log_id' => $log?->id,
+                ]);
+
+                return $this->buildResult(
+                    outcome: 'order_id_mismatch',
+                    payment: $payment,
+                    order: $order,
+                    previousPaymentStatus: $payment->status->value,
+                    previousOrderStatus: $order->status,
+                    reason: 'Relasi order atau midtrans_order_id pada payment berubah dan tidak konsisten.'
+                );
+            }
 
             $previousPaymentStatus = $payment->status->value;
             $previousOrderStatus = $order->status;
