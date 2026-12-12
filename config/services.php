@@ -35,7 +35,6 @@ return [
         ],
     ],
 
-
     'midtrans' => [
         'server_key' => env('MIDTRANS_SERVER_KEY'),
         'client_key' => env('MIDTRANS_CLIENT_KEY'),
@@ -43,6 +42,7 @@ return [
     ],
 
     'topup' => [
+        'provider' => env('TOPUP_PROVIDER', 'mock'),
         'mock_mode' => env('TOPUP_MOCK_MODE', 'always_success'),
     ],
 

@@ -1,11 +1,13 @@
 <?php
 
+use App\Exceptions\InvalidTopUpProviderException;
 use App\Jobs\ProcessTopUp;
 use App\Models\Game;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\TopUpTransaction;
 use App\Models\User;
+use App\Services\TopUp\ProvidesTopUpIdentity;
 use App\Services\TopUp\TopUpProviderInterface;
 
 function createOrderWithStatus(string $status): Order
@@ -227,4 +229,141 @@ it('kegagalan update database setelah provider menerima submission tidak menyeba
     expect($transaction->status)->toBe('in_flight');
     expect($transaction->reconciliation_required)->toBeTrue();
     expect($transaction->attempt_count)->toBe(1);
+});
+
+it('identitas provider pada top_up_transactions mengikuti konfigurasi dan implementasi provider tanpa hardcoded mock', function () {
+    $originalDriver = config('services.topup.provider');
+
+    try {
+        config()->set('services.topup.provider', 'digiflazz');
+
+        $this->mock(TopUpProviderInterface::class, function ($mock) {
+            $mock->shouldReceive('process')
+                ->once()
+                ->andReturn([
+                    'status' => 'success',
+                    'provider_reference_id' => 'DGF-001',
+                    'response_payload' => ['message' => 'ok'],
+                ]);
+        });
+
+        $configuredOrder = createOrderWithStatus('paid');
+        (new ProcessTopUp($configuredOrder))->handle(app(TopUpProviderInterface::class));
+
+        $this->assertDatabaseHas('top_up_transactions', [
+            'order_id' => $configuredOrder->id,
+            'provider' => 'digiflazz',
+            'status' => 'success',
+        ]);
+
+        $customProvider = new class implements ProvidesTopUpIdentity, TopUpProviderInterface
+        {
+            public function providerName(): string
+            {
+                return 'vip_reseller';
+            }
+
+            public function process(Order $order, ?string $idempotencyKey = null): array
+            {
+                return [
+                    'status' => 'success',
+                    'provider_reference_id' => 'VIP-001',
+                    'response_payload' => ['idempotency_key' => $idempotencyKey],
+                ];
+            }
+        };
+
+        $identityOrder = createOrderWithStatus('paid');
+        (new ProcessTopUp($identityOrder))->handle($customProvider);
+
+        $this->assertDatabaseHas('top_up_transactions', [
+            'order_id' => $identityOrder->id,
+            'provider' => 'vip_reseller',
+            'status' => 'success',
+        ]);
+    } finally {
+        config()->set('services.topup.provider', $originalDriver);
+    }
+});
+
+it('meneruskan idempotency key yang stabil ke provider untuk order yang sama', function () {
+    $order = createOrderWithStatus('paid');
+    $expectedKey = "TOPUP-{$order->order_number}";
+    $capturedKeys = [];
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use (&$capturedKeys) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->withArgs(function (Order $passedOrder, ?string $idempotencyKey) use (&$capturedKeys) {
+                $capturedKeys[] = $idempotencyKey;
+
+                return $passedOrder->id > 0 && is_string($idempotencyKey) && $idempotencyKey !== '';
+            })
+            ->andReturn([
+                'status' => 'success',
+                'provider_reference_id' => 'MOCK-IDEM-1',
+                'response_payload' => ['message' => 'ok'],
+            ]);
+    });
+
+    (new ProcessTopUp($order))->handle(app(TopUpProviderInterface::class));
+    // Duplicate execution must not invoke provider again or alter the persisted key
+    (new ProcessTopUp($order))->handle(app(TopUpProviderInterface::class));
+
+    expect($capturedKeys)->toBe([$expectedKey]);
+
+    $this->assertDatabaseHas('top_up_transactions', [
+        'order_id' => $order->id,
+        'idempotency_key' => $expectedKey,
+        'attempt_count' => 1,
+    ]);
+
+    // Pre-existing pending transaction for another order must reuse its stored key
+    $pendingRetryOrder = createOrderWithStatus('paid');
+    TopUpTransaction::create([
+        'order_id' => $pendingRetryOrder->id,
+        'provider' => 'mock',
+        'idempotency_key' => 'TOPUP-STABLE-EXISTING-KEY',
+        'status' => 'pending',
+        'attempt_count' => 0,
+        'reconciliation_required' => false,
+    ]);
+
+    $reusedKeys = [];
+    $this->mock(TopUpProviderInterface::class, function ($mock) use (&$reusedKeys) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->withArgs(function (Order $passedOrder, ?string $idempotencyKey) use (&$reusedKeys) {
+                $reusedKeys[] = $idempotencyKey;
+
+                return $idempotencyKey === 'TOPUP-STABLE-EXISTING-KEY';
+            })
+            ->andReturn([
+                'status' => 'success',
+                'provider_reference_id' => 'MOCK-IDEM-2',
+                'response_payload' => ['message' => 'ok'],
+            ]);
+    });
+
+    (new ProcessTopUp($pendingRetryOrder))->handle(app(TopUpProviderInterface::class));
+    expect($reusedKeys)->toBe(['TOPUP-STABLE-EXISTING-KEY']);
+});
+
+it('resolusi TopUpProviderInterface gagal secara eksplisit di production jika memakai driver mock', function () {
+    $originalEnv = app('env');
+    $originalConfigEnv = config('app.env');
+    $originalDriver = config('services.topup.provider');
+
+    try {
+        app()->instance('env', 'production');
+        config()->set('app.env', 'production');
+        config()->set('services.topup.provider', 'mock');
+
+        expect(fn () => app(TopUpProviderInterface::class))
+            ->toThrow(InvalidTopUpProviderException::class);
+    } finally {
+        app()->instance('env', $originalEnv);
+        config()->set('app.env', $originalConfigEnv);
+        config()->set('services.topup.provider', $originalDriver);
+    }
 });

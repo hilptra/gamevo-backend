@@ -2,8 +2,8 @@
 
 namespace App\Providers;
 
-use App\Services\TopUp\MockTopUpProvider;
 use App\Services\TopUp\TopUpProviderInterface;
+use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Auth\Notifications\ResetPassword;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
@@ -17,7 +17,11 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        $this->app->bind(TopUpProviderInterface::class, MockTopUpProvider::class);
+        $this->app->singleton(TopUpProviderManager::class);
+
+        $this->app->bind(TopUpProviderInterface::class, function ($app): TopUpProviderInterface {
+            return $app->make(TopUpProviderManager::class)->resolve();
+        });
     }
 
     /**

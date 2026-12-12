@@ -1,11 +1,14 @@
 <?php
 
+use App\Exceptions\InvalidTopUpProviderException;
 use App\Models\Order;
 use App\Services\TopUp\MockTopUpProvider;
 use App\Services\TopUp\TopUpProviderInterface;
+use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Support\Facades\Log;
+use Tests\TestCase;
 
-uses(Tests\TestCase::class);
+uses(TestCase::class);
 
 function makeDummyOrder(): Order
 {
@@ -116,4 +119,78 @@ it('mode random tetap mengembalikan kontrak payload yang valid tanpa bergantung 
     expect($result['response_payload']['provider'])->toBe('mock');
     expect($result['response_payload']['mode'])->toBe('random');
     expect($result['response_payload']['message'])->toBe($expectedMessages[$result['status']]);
+});
+
+it('environment local dan testing menggunakan driver mock secara default', function () {
+    $originalEnv = app('env');
+    $originalConfigEnv = config('app.env');
+    $originalDriver = config('services.topup.provider');
+
+    try {
+        config()->set('services.topup.provider', 'mock');
+
+        app()->instance('env', 'testing');
+        config()->set('app.env', 'testing');
+        expect(app(TopUpProviderInterface::class))->toBeInstanceOf(MockTopUpProvider::class);
+
+        app()->instance('env', 'local');
+        config()->set('app.env', 'local');
+        expect(app(TopUpProviderInterface::class))->toBeInstanceOf(MockTopUpProvider::class);
+    } finally {
+        app()->instance('env', $originalEnv);
+        config()->set('app.env', $originalConfigEnv);
+        config()->set('services.topup.provider', $originalDriver);
+    }
+});
+
+it('environment production menolak MockTopUpProvider secara eksplisit tanpa fallback', function () {
+    $originalEnv = app('env');
+    $originalConfigEnv = config('app.env');
+    $originalDriver = config('services.topup.provider');
+
+    try {
+        app()->instance('env', 'production');
+        config()->set('app.env', 'production');
+        config()->set('services.topup.provider', 'mock');
+
+        expect(fn () => app(TopUpProviderInterface::class))
+            ->toThrow(InvalidTopUpProviderException::class);
+
+        expect(fn () => app(TopUpProviderManager::class)->resolve())
+            ->toThrow(InvalidTopUpProviderException::class);
+
+        expect(fn () => (new MockTopUpProvider)->process(makeDummyOrder(), 'TOPUP-PROD-GUARD'))
+            ->toThrow(InvalidTopUpProviderException::class);
+    } finally {
+        app()->instance('env', $originalEnv);
+        config()->set('app.env', $originalConfigEnv);
+        config()->set('services.topup.provider', $originalDriver);
+    }
+});
+
+it('driver top-up tidak dikenal, kosong, atau invalid ditolak secara eksplisit tanpa fallback ke mock', function () {
+    $originalDriver = config('services.topup.provider');
+
+    try {
+        foreach (['unknown_driver', 'digiflazz', '', '   ', null, 123] as $invalidDriver) {
+            config()->set('services.topup.provider', $invalidDriver);
+
+            expect(fn () => app(TopUpProviderInterface::class))
+                ->toThrow(InvalidTopUpProviderException::class);
+        }
+    } finally {
+        config()->set('services.topup.provider', $originalDriver);
+    }
+});
+
+it('MockTopUpProvider menerima idempotency key secara eksplisit dan tetap kompatibel tanpa argumen kedua', function () {
+    config()->set('services.topup.mock_mode', MockTopUpProvider::MODE_ALWAYS_SUCCESS);
+    $provider = app(TopUpProviderInterface::class);
+    $order = makeDummyOrder();
+
+    $explicitResult = $provider->process($order, 'TOPUP-ORD-MOCK-UNIT-001');
+    expect($explicitResult['response_payload']['idempotency_key'])->toBe('TOPUP-ORD-MOCK-UNIT-001');
+
+    $fallbackResult = $provider->process($order);
+    expect($fallbackResult['response_payload']['idempotency_key'])->toBe('TOPUP-ORD-MOCK-UNIT-001');
 });

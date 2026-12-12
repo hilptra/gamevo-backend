@@ -2,9 +2,11 @@
 
 namespace App\Jobs;
 
+use App\Exceptions\InvalidTopUpProviderException;
 use App\Models\Order;
 use App\Models\TopUpTransaction;
 use App\Services\TopUp\TopUpProviderInterface;
+use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -36,9 +38,14 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
         return (string) $this->order->id;
     }
 
-    public function handle(TopUpProviderInterface $provider): void
-    {
-        $claim = DB::transaction(function (): ?array {
+    public function handle(
+        TopUpProviderInterface $provider,
+        ?TopUpProviderManager $providerManager = null
+    ): void {
+        $providerManager ??= app(TopUpProviderManager::class);
+        $providerName = $providerManager->resolveProviderName($provider);
+
+        $claim = DB::transaction(function () use ($providerName): ?array {
             /** @var Order|null $lockedOrder */
             $lockedOrder = Order::whereKey($this->order->id)
                 ->lockForUpdate()
@@ -58,7 +65,7 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
                 ->first()
                 ?? TopUpTransaction::create([
                     'order_id' => $lockedOrder->id,
-                    'provider' => 'mock',
+                    'provider' => $providerName,
                     'idempotency_key' => "TOPUP-{$lockedOrder->order_number}",
                     'status' => 'pending',
                     'attempt_count' => 0,
@@ -88,7 +95,9 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
                 return null;
             }
 
-            $idempotencyKey = $transaction->idempotency_key ?? "TOPUP-{$lockedOrder->order_number}";
+            $idempotencyKey = $transaction->idempotency_key !== null && trim($transaction->idempotency_key) !== ''
+                ? $transaction->idempotency_key
+                : "TOPUP-{$lockedOrder->order_number}";
 
             if ($lockedOrder->status === 'paid') {
                 $lockedOrder->update(['status' => 'processing']);
@@ -112,6 +121,7 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
             return [
                 'order' => $lockedOrder,
                 'transaction_id' => $transaction->id,
+                'idempotency_key' => $idempotencyKey,
             ];
         });
 
@@ -122,9 +132,12 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
         /** @var Order $lockedOrder */
         $lockedOrder = $claim['order'];
         $transactionId = $claim['transaction_id'];
+        $idempotencyKey = $claim['idempotency_key'];
 
         try {
-            $result = $provider->process($lockedOrder);
+            $result = $provider->process($lockedOrder, $idempotencyKey);
+        } catch (InvalidTopUpProviderException $e) {
+            throw $e;
         } catch (\Throwable $e) {
             TopUpTransaction::whereKey($transactionId)->update([
                 'status' => 'reconciling',

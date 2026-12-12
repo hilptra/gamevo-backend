@@ -2,10 +2,11 @@
 
 namespace App\Services\TopUp;
 
+use App\Exceptions\InvalidTopUpProviderException;
 use App\Models\Order;
 use Illuminate\Support\Facades\Log;
 
-class MockTopUpProvider implements TopUpProviderInterface
+class MockTopUpProvider implements ProvidesTopUpIdentity, TopUpProviderInterface
 {
     public const MODE_ALWAYS_SUCCESS = 'always_success';
 
@@ -29,20 +30,31 @@ class MockTopUpProvider implements TopUpProviderInterface
         private readonly ?string $mode = null,
     ) {}
 
-    public function process(Order $order): array
+    public function providerName(): string
     {
+        return TopUpProviderManager::DRIVER_MOCK;
+    }
+
+    public function process(Order $order, ?string $idempotencyKey = null): array
+    {
+        $this->ensureNotProduction();
+
         // Simulasi delay seolah-olah manggil API provider asli
         sleep(1);
 
         $mode = $this->resolveMode();
         $result = $this->resolveOutcome($mode);
+        $resolvedIdempotencyKey = $idempotencyKey !== null && trim($idempotencyKey) !== ''
+            ? trim($idempotencyKey)
+            : "TOPUP-{$order->order_number}";
 
         return [
             'status' => $result,
             'provider_reference_id' => 'MOCK-'.strtoupper(uniqid()),
             'response_payload' => [
-                'provider' => 'mock',
+                'provider' => $this->providerName(),
                 'mode' => $mode,
+                'idempotency_key' => $resolvedIdempotencyKey,
                 'processed_at' => now()->toIso8601String(),
                 'message' => match ($result) {
                     'success' => 'Top up berhasil diproses.',
@@ -84,6 +96,18 @@ class MockTopUpProvider implements TopUpProviderInterface
         }
 
         return $normalizedMode;
+    }
+
+    private function ensureNotProduction(): void
+    {
+        if (
+            app()->environment('production')
+            || strtolower(trim((string) config('app.env', ''))) === 'production'
+        ) {
+            throw new InvalidTopUpProviderException(
+                'MockTopUpProvider tidak dapat dijalankan pada environment production.'
+            );
+        }
     }
 
     private function resolveOutcome(string $mode): string
