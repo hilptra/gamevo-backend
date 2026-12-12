@@ -1,0 +1,44 @@
+[1mdiff --git a/app/Models/Payment.php b/app/Models/Payment.php[m
+[1mindex 35bab07..dc81e58 100644[m
+[1m--- a/app/Models/Payment.php[m
+[1m+++ b/app/Models/Payment.php[m
+[36m@@ -84,4 +84,14 @@[m [mpublic function isSnapRequestUncertain(int $timeoutSeconds = 60): bool[m
+ [m
+         return false;[m
+     }[m
+[31m-}[m
+\ No newline at end of file[m
+[32m+[m
+[32m+[m[32m    public function isSafeToRetrySnapCreation(): bool[m
+[32m+[m[32m    {[m
+[32m+[m[32m        return $this->status === PaymentStatus::FAILED[m
+[32m+[m[32m            && $this->provider_status === 'gateway_error'[m
+[32m+[m[32m            && blank($this->snap_token)[m
+[32m+[m[32m            && blank($this->midtrans_transaction_id)[m
+[32m+[m[32m            && blank($this->payment_method)[m
+[32m+[m[32m            && $this->paid_at === null;[m
+[32m+[m[32m    }[m
+[32m+[m[32m}[m
+[1mdiff --git a/app/Services/Midtrans/MidtransSnapClient.php b/app/Services/Midtrans/MidtransSnapClient.php[m
+[1mindex e7d657e..a7491b8 100644[m
+[1m--- a/app/Services/Midtrans/MidtransSnapClient.php[m
+[1m+++ b/app/Services/Midtrans/MidtransSnapClient.php[m
+[36m@@ -12,10 +12,17 @@[m [mclass MidtransSnapClient[m
+ {[m
+     public function getSnapToken(array $params): string[m
+     {[m
+[31m-        return $this->withSdkConfig([m
+[32m+[m[32m        $token = $this->withSdkConfig([m
+             fn (): string => $this->createRawSnapToken($params),[m
+             enableSnapSecurityFlags: true,[m
+         );[m
+[32m+[m
+[32m+[m[32m        $normalizedToken = trim($token);[m
+[32m+[m[32m        if ($normalizedToken === '') {[m
+[32m+[m[32m            throw new PaymentGatewayException('Respons Snap Token dari Midtrans kosong atau tidak valid.');[m
+[32m+[m[32m        }[m
+[32m+[m
+[32m+[m[32m        return $normalizedToken;[m
+     }[m
+ [m
+     /**[m

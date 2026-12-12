@@ -7,8 +7,10 @@ use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentWebhookLog;
 use App\Models\Product;
+use App\Models\TopUpTransaction;
 use App\Models\User;
 use App\Services\PaymentWebhookService;
+use App\Services\TopUp\TopUpProviderInterface;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 
@@ -472,6 +474,121 @@ it('menghentikan pemrosesan webhook tanpa mutasi status apabila relasi order ata
         ->and($orderB->fresh()->status)->toBe('pending')
         ->and($paymentC->fresh()->status)->toBe(PaymentStatus::PENDING)
         ->and($logC->fresh()->processed)->toBeFalse();
+
+    Queue::assertNothingPushed();
+});
+
+it('refund pada order paid yang belum diproses menyinkronkan status order menjadi failed dan bersifat idempotent', function () {
+    Queue::fake();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-REF-PRE-1', 25000);
+    $order->update(['status' => 'paid']);
+    $payment->update([
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'paid_at' => now()->subMinutes(3),
+    ]);
+
+    $refundPayload = buildWebhookPayload('ORD-REF-PRE-1', '25000.00', 'refund');
+
+    $this->postJson('/api/webhooks/payment', $refundPayload)->assertStatus(200);
+    $this->postJson('/api/webhooks/payment', $refundPayload)->assertStatus(200);
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($order->fresh()->status)->toBe('failed');
+
+    // Queued ProcessTopUp arriving afterward must NOT invoke provider
+    $provider = Mockery::mock(TopUpProviderInterface::class);
+    $provider->shouldNotReceive('process');
+    app()->instance(TopUpProviderInterface::class, $provider);
+
+    (new ProcessTopUp($order->fresh()))->handle($provider);
+
+    expect($order->fresh()->status)->toBe('failed')
+        ->and(TopUpTransaction::where('order_id', $order->id)->exists())->toBeFalse();
+
+    Queue::assertPushed(ProcessTopUp::class, 0);
+});
+
+it('refund pada order processing dan order success menjaga histori fulfillment serta menandai manual review', function () {
+    Queue::fake();
+
+    // Case 1: processing with in_flight TopUpTransaction
+    [$processingOrder, $processingPayment] = createOrderWithPendingPayment('ORD-REF-PROC-1', 30000);
+    $processingOrder->update(['status' => 'processing']);
+    $processingPayment->update([
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'paid_at' => now()->subMinutes(2),
+    ]);
+    $inFlightTx = TopUpTransaction::create([
+        'order_id' => $processingOrder->id,
+        'provider' => 'mock',
+        'idempotency_key' => "TOPUP-{$processingOrder->order_number}",
+        'status' => 'in_flight',
+        'request_payload' => ['idempotency_key' => "TOPUP-{$processingOrder->order_number}"],
+        'attempt_count' => 1,
+        'submitted_at' => now()->subSeconds(20),
+        'reconciliation_required' => false,
+    ]);
+
+    $procPayload = buildWebhookPayload('ORD-REF-PROC-1', '30000.00', 'refund');
+    $procLog = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $procPayload,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $procResult = app(PaymentWebhookService::class)->applyStatusPayload($procPayload, $procLog);
+
+    expect($procResult['outcome'])->toBe('refund_requires_review')
+        ->and($processingPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($processingOrder->fresh()->status)->toBe('processing')
+        ->and($inFlightTx->fresh()->status)->toBe('in_flight')
+        ->and($inFlightTx->fresh()->reconciliation_required)->toBeTrue()
+        ->and($inFlightTx->fresh()->attempt_count)->toBe(1)
+        ->and($inFlightTx->fresh()->request_payload['idempotency_key'])->toBe("TOPUP-{$processingOrder->order_number}");
+
+    // Duplicate refund must remain idempotent
+    $dupResult = app(PaymentWebhookService::class)->applyStatusPayload($procPayload, $procLog);
+    expect($dupResult['outcome'])->toBe('duplicate');
+
+    // Case 2: success with completed TopUpTransaction
+    [$successOrder, $successPayment] = createOrderWithPendingPayment('ORD-REF-SUC-1', 30000);
+    $successOrder->update(['status' => 'success']);
+    $successPayment->update([
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'paid_at' => now()->subMinutes(5),
+    ]);
+    $successTx = TopUpTransaction::create([
+        'order_id' => $successOrder->id,
+        'provider' => 'mock',
+        'provider_reference_id' => 'MOCK-DONE-1',
+        'idempotency_key' => "TOPUP-{$successOrder->order_number}",
+        'status' => 'success',
+        'response_payload' => ['message' => 'Top up berhasil diproses.'],
+        'attempt_count' => 1,
+        'submitted_at' => now()->subMinutes(4),
+        'reconciliation_required' => false,
+    ]);
+
+    $sucPayload = buildWebhookPayload('ORD-REF-SUC-1', '30000.00', 'refund');
+    $sucLog = PaymentWebhookLog::create([
+        'source' => 'midtrans',
+        'payload' => $sucPayload,
+        'signature_valid' => true,
+        'processed' => false,
+    ]);
+
+    $sucResult = app(PaymentWebhookService::class)->applyStatusPayload($sucPayload, $sucLog);
+
+    expect($sucResult['outcome'])->toBe('refund_requires_review')
+        ->and($successPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($successOrder->fresh()->status)->toBe('success')
+        ->and($successTx->fresh()->status)->toBe('success')
+        ->and($successTx->fresh()->provider_reference_id)->toBe('MOCK-DONE-1')
+        ->and($successTx->fresh()->reconciliation_required)->toBeFalse();
 
     Queue::assertNothingPushed();
 });

@@ -1,22 +1,26 @@
 <?php
 
+use App\Enums\PaymentStatus;
 use App\Exceptions\InvalidTopUpProviderException;
 use App\Jobs\ProcessTopUp;
 use App\Models\Game;
 use App\Models\Order;
+use App\Models\Payment;
+use App\Models\PaymentWebhookLog;
 use App\Models\Product;
 use App\Models\TopUpTransaction;
 use App\Models\User;
+use App\Services\PaymentWebhookService;
 use App\Services\TopUp\ProvidesTopUpIdentity;
 use App\Services\TopUp\TopUpProviderInterface;
 
-function createOrderWithStatus(string $status): Order
+function createOrderWithStatus(string $status, ?PaymentStatus $paymentStatus = PaymentStatus::PAID): Order
 {
     $user = User::factory()->create();
     $game = Game::factory()->create(['requires_server_id' => false]);
     $product = Product::factory()->create(['game_id' => $game->id]);
 
-    return Order::create([
+    $order = Order::create([
         'order_number' => 'ORD-JOB-'.uniqid(),
         'user_id' => $user->id,
         'product_id' => $product->id,
@@ -25,6 +29,20 @@ function createOrderWithStatus(string $status): Order
         'price_snapshot' => 20000,
         'status' => $status,
     ]);
+
+    if ($paymentStatus !== null) {
+        Payment::create([
+            'order_id' => $order->id,
+            'attempt_number' => 1,
+            'midtrans_order_id' => $order->order_number,
+            'amount' => $order->price_snapshot,
+            'status' => $paymentStatus,
+            'provider_status' => $paymentStatus === PaymentStatus::PAID ? 'settlement' : $paymentStatus->value,
+            'paid_at' => $paymentStatus === PaymentStatus::PAID ? now()->subMinute() : null,
+        ]);
+    }
+
+    return $order;
 }
 
 it('job menyimpan hasil top up dan update status order saat sukses', function () {
@@ -347,6 +365,129 @@ it('meneruskan idempotency key yang stabil ke provider untuk order yang sama', f
 
     (new ProcessTopUp($pendingRetryOrder))->handle(app(TopUpProviderInterface::class));
     expect($reusedKeys)->toBe(['TOPUP-STABLE-EXISTING-KEY']);
+});
+
+it('ProcessTopUp menolak order tanpa payment PAID maupun dengan payment berstatus non-PAID atau REFUNDED', function (?PaymentStatus $paymentStatus) {
+    $this->mock(TopUpProviderInterface::class, function ($mock) {
+        $mock->shouldNotReceive('process');
+    });
+
+    $order = createOrderWithStatus('paid', $paymentStatus);
+
+    (new ProcessTopUp($order))->handle(app(TopUpProviderInterface::class));
+
+    expect($order->fresh()->status)->toBe('paid')
+        ->and(TopUpTransaction::where('order_id', $order->id)->exists())->toBeFalse();
+})->with([
+    'missing payment' => [null],
+    'refunded payment' => [PaymentStatus::REFUNDED],
+    'pending payment' => [PaymentStatus::PENDING],
+    'challenged payment' => [PaymentStatus::CHALLENGED],
+    'failed payment' => [PaymentStatus::FAILED],
+    'expired payment' => [PaymentStatus::EXPIRED],
+    'cancelled payment' => [PaymentStatus::CANCELLED],
+]);
+
+it('refund yang masuk saat ProcessTopUp sedang berjalan menjaga konsistensi dan memblokir retry kedua', function () {
+    $order = createOrderWithStatus('paid', PaymentStatus::PAID);
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use ($order) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->andReturnUsing(function () use ($order): array {
+                $payload = [
+                    'order_id' => $order->order_number,
+                    'status_code' => '200',
+                    'gross_amount' => '20000.00',
+                    'currency' => 'IDR',
+                    'transaction_status' => 'refund',
+                    'transaction_id' => 'midtrans-refund-race-1',
+                    'payment_type' => 'qris',
+                ];
+                $log = PaymentWebhookLog::create([
+                    'source' => 'midtrans',
+                    'payload' => $payload,
+                    'signature_valid' => true,
+                    'processed' => false,
+                ]);
+
+                $outcome = app(PaymentWebhookService::class)->process($payload, $log);
+                expect($outcome)->toBe('refund_requires_review');
+
+                return [
+                    'status' => 'pending',
+                    'provider_reference_id' => 'MOCK-INFLIGHT-REF',
+                    'response_payload' => ['message' => 'processing'],
+                ];
+            });
+    });
+
+    (new ProcessTopUp($order))->handle(app(TopUpProviderInterface::class));
+
+    // Subsequent duplicate job must NOT re-submit to provider
+    (new ProcessTopUp($order->fresh()))->handle(app(TopUpProviderInterface::class));
+
+    $payment = Payment::where('order_id', $order->id)->first();
+    $transaction = TopUpTransaction::where('order_id', $order->id)->first();
+
+    expect($payment->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($order->fresh()->status)->toBe('processing')
+        ->and($transaction->status)->toBe('reconciling')
+        ->and($transaction->reconciliation_required)->toBeTrue()
+        ->and($transaction->attempt_count)->toBe(1);
+});
+
+it('refund yang masuk saat ProcessTopUp sedang berjalan tetap menjaga reconciliation_required true ketika provider mengembalikan success', function () {
+    $order = createOrderWithStatus('paid', PaymentStatus::PAID);
+    $webhookInvoked = false;
+
+    $this->mock(TopUpProviderInterface::class, function ($mock) use ($order, &$webhookInvoked) {
+        $mock->shouldReceive('process')
+            ->once()
+            ->andReturnUsing(function () use ($order, &$webhookInvoked): array {
+                $payload = [
+                    'order_id' => $order->order_number,
+                    'status_code' => '200',
+                    'gross_amount' => '20000.00',
+                    'currency' => 'IDR',
+                    'transaction_status' => 'refund',
+                    'transaction_id' => 'midtrans-refund-race-suc-1',
+                    'payment_type' => 'qris',
+                ];
+                $log = PaymentWebhookLog::create([
+                    'source' => 'midtrans',
+                    'payload' => $payload,
+                    'signature_valid' => true,
+                    'processed' => false,
+                ]);
+
+                $outcome = app(PaymentWebhookService::class)->process($payload, $log);
+                expect($outcome)->toBe('refund_requires_review');
+                $webhookInvoked = true;
+
+                return [
+                    'status' => 'success',
+                    'provider_reference_id' => 'MOCK-REFUND-RACE-SUC',
+                    'response_payload' => ['message' => 'Top up berhasil diproses.'],
+                ];
+            });
+    });
+
+    (new ProcessTopUp($order))->handle(app(TopUpProviderInterface::class));
+
+    // Subsequent duplicate job must NOT invoke provider again
+    (new ProcessTopUp($order->fresh()))->handle(app(TopUpProviderInterface::class));
+
+    $payment = Payment::where('order_id', $order->id)->first();
+    $transaction = TopUpTransaction::where('order_id', $order->id)->first();
+
+    expect($webhookInvoked)->toBeTrue()
+        ->and($payment->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($transaction->status)->toBe('success')
+        ->and($order->fresh()->status)->toBe('success')
+        ->and($transaction->reconciliation_required)->toBeTrue()
+        ->and($transaction->provider_reference_id)->toBe('MOCK-REFUND-RACE-SUC')
+        ->and($transaction->attempt_count)->toBe(1);
 });
 
 it('resolusi TopUpProviderInterface gagal secara eksplisit di production jika memakai driver mock', function () {

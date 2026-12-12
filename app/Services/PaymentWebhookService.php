@@ -7,6 +7,7 @@ use App\Jobs\ProcessTopUp;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentWebhookLog;
+use App\Models\TopUpTransaction;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -375,6 +376,40 @@ class PaymentWebhookService
                 $order->update(['status' => 'expired']);
             } elseif (in_array($targetStatus, [PaymentStatus::FAILED, PaymentStatus::CANCELLED], true) && $order->status === 'pending') {
                 $order->update(['status' => 'failed']);
+            } elseif ($targetStatus === PaymentStatus::REFUNDED) {
+                /** @var TopUpTransaction|null $topUpTransaction */
+                $topUpTransaction = TopUpTransaction::where('order_id', $order->id)
+                    ->lockForUpdate()
+                    ->first();
+
+                $fulfillmentStarted = in_array($order->status, ['processing', 'success'], true)
+                    || ($topUpTransaction !== null && (
+                        $topUpTransaction->status !== 'pending'
+                        || $topUpTransaction->submitted_at !== null
+                        || $topUpTransaction->attempt_count > 0
+                        || $topUpTransaction->reconciliation_required
+                    ));
+
+                if ($fulfillmentStarted) {
+                    if ($topUpTransaction !== null && $topUpTransaction->status !== 'success' && ! $topUpTransaction->reconciliation_required) {
+                        $topUpTransaction->update(['reconciliation_required' => true]);
+                    }
+
+                    Log::warning('Payment refunded after top-up fulfillment already started or completed; manual review required', [
+                        'payment_id' => $payment->id,
+                        'order_id' => $order->id,
+                        'order_number' => $order->order_number,
+                        'order_status' => $order->status,
+                        'top_up_transaction_id' => $topUpTransaction?->id,
+                        'top_up_status' => $topUpTransaction?->status,
+                        'webhook_log_id' => $log?->id,
+                    ]);
+
+                    $outcome = 'refund_requires_review';
+                    $reason = 'Payment tercatat refunded, tetapi fulfillment top-up sudah berjalan atau selesai dan membutuhkan pemeriksaan manual.';
+                } elseif (in_array($order->status, ['pending', 'paid'], true)) {
+                    $order->update(['status' => 'failed']);
+                }
             }
 
             $this->markWebhookLogProcessed($log);

@@ -2,8 +2,10 @@
 
 namespace App\Jobs;
 
+use App\Enums\PaymentStatus;
 use App\Exceptions\InvalidTopUpProviderException;
 use App\Models\Order;
+use App\Models\Payment;
 use App\Models\TopUpTransaction;
 use App\Services\TopUp\TopUpProviderInterface;
 use App\Services\TopUp\TopUpProviderManager;
@@ -15,6 +17,7 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class ProcessTopUp implements ShouldBeUnique, ShouldQueue
 {
@@ -56,6 +59,30 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
             }
 
             if (! in_array($lockedOrder->status, ['paid', 'processing'], true)) {
+                return null;
+            }
+
+            $payments = Payment::where('order_id', $lockedOrder->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            if ($payments->contains(fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED)) {
+                Log::warning('Skipping top-up submission; payment has been refunded', [
+                    'order_id' => $lockedOrder->id,
+                    'order_number' => $lockedOrder->order_number,
+                ]);
+
+                return null;
+            }
+
+            if (! $payments->contains(fn (Payment $payment): bool => $payment->status === PaymentStatus::PAID)) {
+                Log::warning('Skipping top-up submission; order does not have a PAID payment', [
+                    'order_id' => $lockedOrder->id,
+                    'order_number' => $lockedOrder->order_number,
+                    'order_status' => $lockedOrder->status,
+                ]);
+
                 return null;
             }
 
@@ -138,20 +165,34 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
             $result = $provider->process($lockedOrder, $idempotencyKey);
         } catch (InvalidTopUpProviderException $e) {
             throw $e;
-        } catch (\Throwable $e) {
-            TopUpTransaction::whereKey($transactionId)->update([
-                'status' => 'reconciling',
-                'reconciliation_required' => true,
-                'response_payload' => [
-                    'reconciliation_required' => true,
-                    'error' => $e->getMessage(),
-                    'occurred_at' => now()->toIso8601String(),
-                ],
-            ]);
+        } catch (Throwable $e) {
+            $refundedDuringCall = DB::transaction(function () use ($lockedOrder, $transactionId, $e): bool {
+                Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+                $payments = Payment::where('order_id', $lockedOrder->id)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+                $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
+
+                if ($transaction) {
+                    $transaction->update([
+                        'status' => 'reconciling',
+                        'reconciliation_required' => true,
+                        'response_payload' => [
+                            'reconciliation_required' => true,
+                            'error' => $e->getMessage(),
+                            'occurred_at' => now()->toIso8601String(),
+                        ],
+                    ]);
+                }
+
+                return $payments->contains(fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED);
+            });
 
             Log::error('Top-up provider call failed with uncertain outcome; reconciliation required', [
                 'order_id' => $lockedOrder->id,
                 'transaction_id' => $transactionId,
+                'payment_refunded' => $refundedDuringCall,
                 'error' => $e->getMessage(),
             ]);
 
@@ -162,20 +203,34 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
 
         DB::transaction(function () use ($lockedOrder, $transactionId, $result, $providerStatus): void {
             $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+            $payments = Payment::where('order_id', $lockedOrder->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
             $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
 
             if (! $order || ! $transaction) {
                 return;
             }
 
+            $isRefunded = $payments->contains(fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED);
+
             if ($providerStatus === 'success') {
                 $transaction->update([
                     'status' => 'success',
-                    'reconciliation_required' => false,
+                    'reconciliation_required' => $isRefunded,
                     'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
                     'response_payload' => $result['response_payload'] ?? null,
                 ]);
                 $order->update(['status' => 'success']);
+
+                if ($isRefunded) {
+                    Log::warning('Top-up succeeded on provider after payment transitioned to REFUNDED; manual review required', [
+                        'order_id' => $order->id,
+                        'order_number' => $order->order_number,
+                        'transaction_id' => $transaction->id,
+                    ]);
+                }
 
                 return;
             }
@@ -183,7 +238,7 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
             if ($providerStatus === 'failed') {
                 $transaction->update([
                     'status' => 'failed',
-                    'reconciliation_required' => false,
+                    'reconciliation_required' => $isRefunded,
                     'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
                     'response_payload' => $result['response_payload'] ?? null,
                 ]);
@@ -200,6 +255,14 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
                 'provider_reference_id' => $result['provider_reference_id'] ?? $transaction->provider_reference_id,
                 'response_payload' => $result['response_payload'] ?? null,
             ]);
+
+            if ($isRefunded) {
+                Log::warning('Top-up provider outcome still pending while payment transitioned to REFUNDED; manual review required', [
+                    'order_id' => $order->id,
+                    'order_number' => $order->order_number,
+                    'transaction_id' => $transaction->id,
+                ]);
+            }
         });
     }
 }
