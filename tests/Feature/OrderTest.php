@@ -1,6 +1,7 @@
 <?php
 
 use App\Enums\PaymentStatus;
+use App\Http\Resources\OrderResource;
 use App\Models\Game;
 use App\Models\Order;
 use App\Models\Payment;
@@ -8,6 +9,7 @@ use App\Models\Product;
 use App\Models\TopUpTransaction;
 use App\Models\User;
 use App\Services\OrderService;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 it('berhasil membuat order dengan price snapshot', function () {
@@ -507,4 +509,99 @@ it('mengabaikan user_id pada payload dan selalu membuat order untuk user yang te
     $this->actingAs($victimUser, 'sanctum')
         ->getJson("/api/orders/{$order->id}")
         ->assertStatus(403);
+});
+
+it('menyertakan metadata game_name dan game_slug pada OrderResource dan endpoint orders tanpa N+1', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create([
+        'name' => 'Mobile Legends',
+        'slug' => 'mobile-legends',
+        'is_active' => true,
+        'requires_server_id' => true,
+    ]);
+    $product = Product::factory()->create([
+        'game_id' => $game->id,
+        'name' => '86 Diamonds',
+        'price' => 20000,
+    ]);
+
+    $createResponse = $this->actingAs($user, 'sanctum')->postJson('/api/orders', [
+        'game_id' => $game->id,
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+        'game_server_id' => '2001',
+    ]);
+
+    $createResponse->assertStatus(201)
+        ->assertJsonPath('data.game_name', 'Mobile Legends')
+        ->assertJsonPath('data.game_slug', 'mobile-legends')
+        ->assertJsonPath('data.product_name', '86 Diamonds')
+        ->assertJsonPath('data.price', '20000.00');
+
+    $orderId = $createResponse->json('data.id');
+
+    // Nonaktifkan game setelah order dibuat untuk memastikan histori order tetap menampilkan nama game.
+    $game->update(['is_active' => false]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$orderId}")
+        ->assertStatus(200)
+        ->assertJsonPath('data.game_name', 'Mobile Legends')
+        ->assertJsonPath('data.game_slug', 'mobile-legends')
+        ->assertJsonPath('data.product_name', '86 Diamonds');
+
+    // Buat beberapa order tambahan untuk verifikasi list + bebas N+1.
+    foreach (range(1, 5) as $i) {
+        Order::create([
+            'order_number' => "ORD-META-LIST-{$i}",
+            'user_id' => $user->id,
+            'product_id' => $product->id,
+            'game_account_id' => '123456789',
+            'game_server_id' => '2001',
+            'product_name_snapshot' => $product->name,
+            'price_snapshot' => $product->price,
+            'status' => 'pending',
+        ]);
+    }
+
+    DB::flushQueryLog();
+    DB::enableQueryLog();
+
+    $listResponse = $this->actingAs($user, 'sanctum')->getJson('/api/orders');
+
+    $queryCount = count(DB::getQueryLog());
+    DB::disableQueryLog();
+
+    $listResponse->assertStatus(200)
+        ->assertJsonCount(6, 'data')
+        ->assertJsonPath('data.0.game_name', 'Mobile Legends')
+        ->assertJsonPath('data.0.game_slug', 'mobile-legends');
+
+    // Auth/user + count + orders + payment + top_up + product + game = konstan (<= 8 query).
+    expect($queryCount)->toBeLessThanOrEqual(8);
+});
+
+it('tetap aman mengembalikan null untuk game_name dan game_slug bila relasi produk atau game tidak tersedia', function () {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'price' => 15000]);
+
+    $order = Order::create([
+        'order_number' => 'ORD-NO-REL-001',
+        'user_id' => $user->id,
+        'product_id' => $product->id,
+        'game_account_id' => '11223344',
+        'product_name_snapshot' => 'Legacy Pack',
+        'price_snapshot' => 15000,
+        'status' => 'pending',
+    ]);
+
+    $order->setRelation('product', null);
+
+    $resolved = (new OrderResource($order))->resolve();
+
+    expect($resolved['game_name'])->toBeNull()
+        ->and($resolved['game_slug'])->toBeNull()
+        ->and($resolved['product_name'])->toBe('Legacy Pack')
+        ->and($resolved['order_number'])->toBe('ORD-NO-REL-001');
 });

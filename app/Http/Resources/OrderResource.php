@@ -17,6 +17,7 @@ class OrderResource extends JsonResource
     {
         $payment = $this->payment;
         $topUpTransaction = $this->topUpTransaction;
+        $game = $this->product?->game;
 
         $paymentStatus = $payment?->status instanceof \BackedEnum
             ? $payment->status->value
@@ -29,6 +30,8 @@ class OrderResource extends JsonResource
         return [
             'id' => $this->id,
             'order_number' => $this->order_number,
+            'game_name' => $game?->name,
+            'game_slug' => $game?->slug,
             'product_name' => $this->product_name_snapshot,
             'price' => $this->price_snapshot,
             'game_account_id' => $this->game_account_id,

@@ -51,7 +51,7 @@ class OrderController extends Controller
             expectedGameId: isset($validated['game_id']) ? (int) $validated['game_id'] : null,
         );
 
-        $order->loadMissing(['payment', 'topUpTransaction']);
+        $order->loadMissing(['payment', 'topUpTransaction', 'product.game']);
 
         return response()->json([
             'data' => new OrderResource($order),
@@ -72,7 +72,7 @@ class OrderController extends Controller
 
         $orders = $request->user()
             ->orders()
-            ->with(['payment', 'topUpTransaction'])
+            ->with(['payment', 'topUpTransaction', 'product.game'])
             ->latest()
             ->paginate($perPage);
 
@@ -83,7 +83,7 @@ class OrderController extends Controller
     {
         Gate::authorize('view', $order);
 
-        $order->loadMissing(['payment', 'topUpTransaction']);
+        $order->loadMissing(['payment', 'topUpTransaction', 'product.game']);
 
         return response()->json([
             'data' => new OrderResource($order),
