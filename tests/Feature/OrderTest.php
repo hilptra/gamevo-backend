@@ -433,3 +433,78 @@ it('parameter game dan order numerik tetap bekerja dengan autentikasi dan owners
         ->assertStatus(200)
         ->assertJsonPath('data.id', $order->id);
 });
+
+it('menolak validasi akun untuk game nonaktif dengan 404 walau game memerlukan server id dan server id tidak dikirim', function () {
+    $user = User::factory()->create();
+    $inactiveGame = Game::factory()->create([
+        'is_active' => false,
+        'requires_server_id' => true,
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/games/{$inactiveGame->id}/validate-account", [
+            'game_account_id' => '123456789',
+        ])
+        ->assertStatus(404)
+        ->assertJsonPath('message', 'Game tidak tersedia.');
+
+    // Validasi format input dasar tetap mengembalikan 422 bila game_account_id tidak valid.
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/games/{$inactiveGame->id}/validate-account", [])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors('game_account_id');
+});
+
+it('service layer menolak game_account_id kosong atau hanya whitespace tanpa membuat order', function (string $invalidAccountId) {
+    $user = User::factory()->create();
+    $game = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'is_active' => true]);
+
+    expect(fn () => app(OrderService::class)->createOrder($user, $product, $invalidAccountId, null))
+        ->toThrow(ValidationException::class);
+
+    expect(Order::count())->toBe(0);
+})->with([
+    'string kosong' => [''],
+    'hanya spasi' => ['   '],
+    'tab dan newline' => ["\t\n "],
+]);
+
+it('menolak pembuatan order tanpa autentikasi dengan status 401', function () {
+    $game = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'is_active' => true]);
+
+    $this->postJson('/api/orders', [
+        'product_id' => $product->id,
+        'game_account_id' => '123456789',
+    ])->assertStatus(401);
+
+    expect(Order::count())->toBe(0);
+});
+
+it('mengabaikan user_id pada payload dan selalu membuat order untuk user yang terautentikasi', function () {
+    $authenticatedUser = User::factory()->create();
+    $victimUser = User::factory()->create();
+    $game = Game::factory()->create(['is_active' => true, 'requires_server_id' => false]);
+    $product = Product::factory()->create(['game_id' => $game->id, 'is_active' => true, 'price' => 25000]);
+
+    $response = $this->actingAs($authenticatedUser, 'sanctum')
+        ->postJson('/api/orders', [
+            'user_id' => $victimUser->id,
+            'product_id' => $product->id,
+            'game_account_id' => '123456789',
+        ]);
+
+    $response->assertStatus(201)
+        ->assertJsonPath('data.price', '25000.00');
+
+    $orderId = $response->json('data.id');
+    $order = Order::findOrFail($orderId);
+
+    expect($order->user_id)->toBe($authenticatedUser->id)
+        ->and($order->user_id)->not->toBe($victimUser->id);
+
+    $this->actingAs($victimUser, 'sanctum')
+        ->getJson("/api/orders/{$order->id}")
+        ->assertStatus(403);
+});

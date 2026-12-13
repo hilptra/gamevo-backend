@@ -30,6 +30,12 @@ class OrderService
         ?string $gameServerId,
         ?int $expectedGameId = null
     ): Order {
+        if (blank($gameAccountId)) {
+            throw ValidationException::withMessages([
+                'game_account_id' => ['User ID game wajib diisi.'],
+            ]);
+        }
+
         $maxAttempts = 3;
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {

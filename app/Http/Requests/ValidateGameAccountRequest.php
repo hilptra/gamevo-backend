@@ -33,6 +33,10 @@ class ValidateGameAccountRequest extends FormRequest
             }
 
             $game = $this->route('game');
+            if ($game instanceof Game && ! $game->is_active) {
+                return;
+            }
+
             if ($game instanceof Game && $game->requires_server_id && blank($this->game_server_id)) {
                 $validator->errors()->add('game_server_id', 'Server ID wajib diisi untuk game ini!');
             }
