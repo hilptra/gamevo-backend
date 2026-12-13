@@ -20,7 +20,22 @@ class GameResource extends JsonResource
             'slug' => $this->slug,
             'thumbnail' => $this->thumbnail,
             'requires_server_id' => $this->requires_server_id,
-            'products' => ProductResource::collection($this->whenLoaded('products'))
+            'platforms' => $this->whenLoaded('platforms', function () {
+                return CatalogTaxonomyResource::collection(
+                    $this->platforms->where('is_active', true)->values()
+                );
+            }),
+            'genres' => $this->whenLoaded('genres', function () {
+                return CatalogTaxonomyResource::collection(
+                    $this->genres->where('is_active', true)->values()
+                );
+            }),
+            'tags' => $this->whenLoaded('tags', function () {
+                return CatalogTaxonomyResource::collection(
+                    $this->tags->where('is_active', true)->values()
+                );
+            }),
+            'products' => ProductResource::collection($this->whenLoaded('products')),
         ];
     }
 }
