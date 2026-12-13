@@ -96,3 +96,43 @@ it('mendukung pagination default, per_page maksimum, dan pembatasan per_page mel
         ->assertJsonCount(50, 'data')
         ->assertJsonPath('meta.per_page', 50);
 });
+
+it('mengurutkan produk pada detail game berdasarkan sort_order lalu id sebagai tie-breaker deterministik', function () {
+    $game = Game::factory()->create(['slug' => 'mlbb-sort-test', 'is_active' => true]);
+
+    $higherSortEarlierId = Product::factory()->create([
+        'game_id' => $game->id,
+        'name' => 'Paket B',
+        'sort_order' => 2,
+        'is_active' => true,
+    ]);
+    $tieFirst = Product::factory()->create([
+        'game_id' => $game->id,
+        'name' => 'Paket Tie 1',
+        'sort_order' => 5,
+        'is_active' => true,
+    ]);
+    $tieSecond = Product::factory()->create([
+        'game_id' => $game->id,
+        'name' => 'Paket Tie 2',
+        'sort_order' => 5,
+        'is_active' => true,
+    ]);
+    $lowestSortLaterId = Product::factory()->create([
+        'game_id' => $game->id,
+        'name' => 'Paket A',
+        'sort_order' => 1,
+        'is_active' => true,
+    ]);
+
+    $response = $this->getJson('/api/games/mlbb-sort-test')->assertOk();
+
+    $returnedIds = collect($response->json('data.products'))->pluck('id')->all();
+
+    expect($returnedIds)->toBe([
+        $lowestSortLaterId->id,
+        $higherSortEarlierId->id,
+        $tieFirst->id,
+        $tieSecond->id,
+    ]);
+});

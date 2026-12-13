@@ -23,9 +23,11 @@ class GameController extends Controller
     public function show(string $slug): JsonResponse
     {
         $game = Game::where('slug', $slug)
-            ->where('is_active',true)
+            ->where('is_active', true)
             ->with(['products' => function ($query) {
-                $query->where('is_active',true)->orderBy('sort_order');
+                $query->where('is_active', true)
+                    ->orderBy('sort_order')
+                    ->orderBy('id');
             }])->firstOrFail();
 
         return response()->json([
