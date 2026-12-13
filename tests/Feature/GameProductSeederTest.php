@@ -8,14 +8,15 @@ use Database\Seeders\DatabaseSeeder;
 use Database\Seeders\ProductSeeder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 
-it('melakukan seeding game dan produk demo sesuai struktur katalog', function () {
+it('melakukan seeding game dan produk demo sesuai struktur katalog 20 game', function () {
     $this->seed(DatabaseSeeder::class);
 
-    expect(Game::count())->toBe(2)
-        ->and(Product::count())->toBe(4);
+    expect(Game::count())->toBe(20)
+        ->and(Product::count())->toBe(130);
 
     $ml = Game::where('slug', 'mobile-legends')->firstOrFail();
     $ff = Game::where('slug', 'free-fire')->firstOrFail();
+    $steam = Game::where('slug', 'steam-wallet')->firstOrFail();
 
     expect($ml->name)->toBe('Mobile Legends')
         ->and($ml->thumbnail)->toBeNull()
@@ -27,32 +28,53 @@ it('melakukan seeding game dan produk demo sesuai struktur katalog', function ()
         ->and($ff->requires_server_id)->toBeFalse()
         ->and($ff->is_active)->toBeTrue();
 
+    expect($steam->name)->toBe('Steam Wallet')
+        ->and($steam->requires_server_id)->toBeFalse()
+        ->and($steam->is_active)->toBeTrue();
+
     $mlProducts = $ml->products()->orderBy('sort_order')->get();
     $ffProducts = $ff->products()->orderBy('sort_order')->get();
 
-    expect($mlProducts->pluck('name')->all())->toBe(['86 Diamonds', '172 Diamonds'])
-        ->and($mlProducts->pluck('sort_order')->all())->toBe([1, 2])
-        ->and($ffProducts->pluck('name')->all())->toBe(['70 Diamonds', '140 Diamonds'])
-        ->and($ffProducts->pluck('sort_order')->all())->toBe([1, 2]);
+    expect($mlProducts)->toHaveCount(8)
+        ->and($mlProducts->take(2)->pluck('name')->all())->toBe(['86 Diamonds', '172 Diamonds'])
+        ->and($mlProducts->pluck('sort_order')->all())->toBe(range(1, 8))
+        ->and($ffProducts)->toHaveCount(7)
+        ->and($ffProducts->take(2)->pluck('name')->all())->toBe(['70 Diamonds', '140 Diamonds'])
+        ->and($ffProducts->pluck('sort_order')->all())->toBe(range(1, 7));
+
+    foreach (Game::with('products')->get() as $game) {
+        $productCount = $game->products->count();
+        expect($game->slug)->toMatch('/^[a-z0-9]+(?:-[a-z0-9]+)*$/')
+            ->and($productCount)->toBeGreaterThanOrEqual(5)
+            ->and($productCount)->toBeLessThanOrEqual(8)
+            ->and($game->products->pluck('name')->unique())->toHaveCount($productCount)
+            ->and($game->products->sortBy('sort_order')->pluck('sort_order')->values()->all())
+            ->toBe(range(1, $productCount));
+    }
 
     foreach (Product::all() as $product) {
-        expect((float) $product->price)->toBeGreaterThan(0.0)
+        expect(mb_strlen($product->name))->toBeLessThanOrEqual(45)
+            ->and((float) $product->price)->toBeGreaterThan(0.0)
+            ->and((float) $product->base_price)->toBeGreaterThan(0.0)
+            ->and((float) $product->price)->toBeGreaterThan((float) $product->base_price)
             ->and($product->is_active)->toBeTrue();
     }
 
     $this->getJson('/api/games')
         ->assertOk()
-        ->assertJsonCount(2, 'data');
+        ->assertJsonCount(20, 'data');
 
     $this->getJson('/api/games/mobile-legends')
         ->assertOk()
         ->assertJsonPath('data.slug', 'mobile-legends')
+        ->assertJsonCount(8, 'data.products')
         ->assertJsonPath('data.products.0.name', '86 Diamonds')
         ->assertJsonPath('data.products.1.name', '172 Diamonds');
 
     $this->getJson('/api/games/free-fire')
         ->assertOk()
         ->assertJsonPath('data.slug', 'free-fire')
+        ->assertJsonCount(7, 'data.products')
         ->assertJsonPath('data.products.0.name', '70 Diamonds')
         ->assertJsonPath('data.products.1.name', '140 Diamonds');
 });
@@ -96,8 +118,8 @@ it('idempotent ketika dijalankan berulang kali dan mempertahankan id produk yang
 
     $this->seed(DatabaseSeeder::class);
 
-    expect(Game::count())->toBe(3)
-        ->and(Product::count())->toBe(5);
+    expect(Game::count())->toBe(21)
+        ->and(Product::count())->toBe(131);
 
     $mlAfter = Game::where('slug', 'mobile-legends')->firstOrFail();
     $mlProductAfter = Product::where('game_id', $mlAfter->id)
