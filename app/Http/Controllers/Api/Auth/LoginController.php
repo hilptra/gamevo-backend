@@ -14,8 +14,9 @@ class LoginController extends Controller
 {
     public function login(LoginRequest $request)
     {
-
-        $user = User::where('email', $request->email)->first();
+        $canonicalEmail = User::normalizeEmail($request->validated('email'));
+        $user = User::where('email', $canonicalEmail)->first()
+            ?? User::whereRaw('LOWER(TRIM(email)) = ?', [$canonicalEmail])->first();
 
         if (! $user || ! Hash::check($request->password, $user->password)) {
             return response()->json([

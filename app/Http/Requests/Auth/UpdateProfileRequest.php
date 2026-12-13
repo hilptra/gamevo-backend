@@ -2,9 +2,11 @@
 
 namespace App\Http\Requests\Auth;
 
+use App\Models\User;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\Validator;
 
 class UpdateProfileRequest extends FormRequest
 {
@@ -14,6 +16,17 @@ class UpdateProfileRequest extends FormRequest
     public function authorize(): bool
     {
         return true;
+    }
+
+    protected function prepareForValidation(): void
+    {
+        $rawInput = $this->all();
+
+        if (array_key_exists('email', $rawInput) && is_string($rawInput['email'])) {
+            $this->merge([
+                'email' => User::normalizeEmail($rawInput['email']),
+            ]);
+        }
     }
 
     /**
@@ -27,5 +40,24 @@ class UpdateProfileRequest extends FormRequest
             'name' => ['sometimes', 'string', 'max:255'],
             'email' => ['sometimes', 'string', 'email', 'max:255', Rule::unique('users', 'email')->ignore($this->user()->id)],
         ];
+    }
+
+    public function withValidator(Validator $validator): void
+    {
+        $validator->after(function (Validator $validator): void {
+            if ($validator->errors()->has('email') || ! is_string($this->input('email'))) {
+                return;
+            }
+
+            $canonicalEmail = User::normalizeEmail($this->input('email'));
+
+            $existsOnOtherAccount = User::whereRaw('LOWER(TRIM(email)) = ?', [$canonicalEmail])
+                ->whereKeyNot($this->user()->id)
+                ->exists();
+
+            if ($existsOnOtherAccount) {
+                $validator->errors()->add('email', __('validation.unique', ['attribute' => 'email']));
+            }
+        });
     }
 }

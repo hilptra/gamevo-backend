@@ -6,10 +6,13 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\ChangePasswordRequest;
 use App\Http\Requests\Auth\UpdateProfileRequest;
 use App\Http\Resources\UserResource;
+use App\Models\User;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\PersonalAccessToken;
 
 class ProfileController extends Controller
@@ -28,17 +31,24 @@ class ProfileController extends Controller
         $user = $request->user();
         $validated = $request->validated();
 
-        $emailChanged = array_key_exists('email', $validated) && $validated['email'] !== $user->email;
+        $emailChanged = array_key_exists('email', $validated)
+            && User::normalizeEmail($validated['email']) !== User::normalizeEmail((string) $user->email);
 
-        DB::transaction(function () use ($user, $validated, $emailChanged): void {
-            $user->fill($validated);
+        try {
+            DB::transaction(function () use ($user, $validated, $emailChanged): void {
+                $user->fill($validated);
 
-            if ($emailChanged) {
-                $user->forceFill(['email_verified_at' => null]);
-            }
+                if ($emailChanged) {
+                    $user->forceFill(['email_verified_at' => null]);
+                }
 
-            $user->save();
-        });
+                $user->save();
+            });
+        } catch (UniqueConstraintViolationException) {
+            throw ValidationException::withMessages([
+                'email' => [__('validation.unique', ['attribute' => 'email'])],
+            ]);
+        }
 
         return response()->json([
             'data' => [
