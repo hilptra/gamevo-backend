@@ -31,5 +31,6 @@
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="TOPUP_PROVIDER" value="mock"/>
         <env name="TOPUP_MOCK_MODE" value="always_success"/>
+        <env name="TRUSTED_PROXIES" value="" force="true"/>
     </php>
 </phpunit>
