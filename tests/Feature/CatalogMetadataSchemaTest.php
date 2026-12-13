@@ -137,9 +137,9 @@ it('menambahkan kolom product_type berdefault currency beserta index pada produc
 
     $game = Game::factory()->create();
     $product = Product::factory()->create(['game_id' => $game->id]);
-    $product->refresh();
 
-    expect($product->product_type)->toBe(ProductType::CURRENCY->value);
+    expect(DB::table('products')->where('id', $product->id)->value('product_type'))
+        ->toBe(ProductType::CURRENCY->value);
 
     foreach (ProductType::values() as $index => $validType) {
         $now = now();

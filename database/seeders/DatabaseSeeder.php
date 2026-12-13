@@ -14,6 +14,10 @@ class DatabaseSeeder extends Seeder
         $this->call([
             GameSeeder::class,
             ProductSeeder::class,
+            PlatformSeeder::class,
+            GenreSeeder::class,
+            TagSeeder::class,
+            GameMetadataSeeder::class,
         ]);
     }
 }
