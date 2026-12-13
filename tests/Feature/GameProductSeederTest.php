@@ -19,16 +19,17 @@ it('melakukan seeding game dan produk demo sesuai struktur katalog 20 game', fun
     $steam = Game::where('slug', 'steam-wallet')->firstOrFail();
 
     expect($ml->name)->toBe('Mobile Legends')
-        ->and($ml->thumbnail)->toBeNull()
+        ->and($ml->thumbnail)->toBe('/images/games/mobile-legends.webp')
         ->and($ml->requires_server_id)->toBeTrue()
         ->and($ml->is_active)->toBeTrue();
 
     expect($ff->name)->toBe('Free Fire')
-        ->and($ff->thumbnail)->toBeNull()
+        ->and($ff->thumbnail)->toBe('/images/games/free-fire.webp')
         ->and($ff->requires_server_id)->toBeFalse()
         ->and($ff->is_active)->toBeTrue();
 
     expect($steam->name)->toBe('Steam Wallet')
+        ->and($steam->thumbnail)->toBe('/images/games/steam-wallet.webp')
         ->and($steam->requires_server_id)->toBeFalse()
         ->and($steam->is_active)->toBeTrue();
 
@@ -45,6 +46,7 @@ it('melakukan seeding game dan produk demo sesuai struktur katalog 20 game', fun
     foreach (Game::with('products')->get() as $game) {
         $productCount = $game->products->count();
         expect($game->slug)->toMatch('/^[a-z0-9]+(?:-[a-z0-9]+)*$/')
+            ->and($game->thumbnail)->toBe("/images/games/{$game->slug}.webp")
             ->and($productCount)->toBeGreaterThanOrEqual(5)
             ->and($productCount)->toBeLessThanOrEqual(8)
             ->and($game->products->pluck('name')->unique())->toHaveCount($productCount)
