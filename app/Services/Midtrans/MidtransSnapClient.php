@@ -10,6 +10,10 @@ use Midtrans\Transaction;
 
 class MidtransSnapClient
 {
+    public function __construct(
+        private ?MidtransSandboxConfig $sandboxConfig = null,
+    ) {}
+
     public function getSnapToken(array $params): string
     {
         $token = $this->withSdkConfig(
@@ -107,10 +111,7 @@ class MidtransSnapClient
         bool $enableSnapSecurityFlags = false,
         array $additionalCurlOptions = [],
     ): mixed {
-        $serverKey = (string) config('services.midtrans.server_key');
-        if (trim($serverKey) === '') {
-            throw new PaymentGatewayException('Konfigurasi Midtrans Server Key belum tersedia.');
-        }
+        $serverKey = $this->sandboxConfig()->validatedSandboxServerKey();
 
         $previousServerKey = Config::$serverKey;
         $previousIsProduction = Config::$isProduction;
@@ -120,7 +121,7 @@ class MidtransSnapClient
 
         try {
             Config::$serverKey = $serverKey;
-            Config::$isProduction = (bool) config('services.midtrans.is_production', false);
+            Config::$isProduction = false;
 
             if ($enableSnapSecurityFlags) {
                 Config::$isSanitized = true;
@@ -206,5 +207,10 @@ class MidtransSnapClient
         }
 
         return false;
+    }
+
+    private function sandboxConfig(): MidtransSandboxConfig
+    {
+        return $this->sandboxConfig ??= new MidtransSandboxConfig;
     }
 }

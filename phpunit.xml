@@ -31,6 +31,9 @@
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="TOPUP_PROVIDER" value="mock"/>
         <env name="TOPUP_MOCK_MODE" value="always_success"/>
+        <env name="MIDTRANS_SERVER_KEY" value="SB-Mid-server-testing" force="true"/>
+        <env name="MIDTRANS_SIGNATURE_KEY" value="" force="true"/>
+        <env name="MIDTRANS_IS_PRODUCTION" value="false" force="true"/>
         <env name="TRUSTED_PROXIES" value="" force="true"/>
     </php>
 </phpunit>

@@ -10,6 +10,7 @@ use App\Models\Payment;
 use App\Models\Product;
 use App\Models\TopUpTransaction;
 use App\Models\User;
+use App\Services\Midtrans\MidtransSandboxConfig;
 use App\Services\Midtrans\MidtransSnapClient;
 use App\Services\PaymentReconciliationService;
 use App\Services\TopUp\TopUpProviderInterface;
@@ -802,5 +803,182 @@ it('MidtransSnapClient::getSnapToken dan getTransactionStatus menerapkan timeout
         Config::$isSanitized = $previousIsSanitized;
         Config::$is3ds = $previousIs3ds;
         Config::$curlOptions = $previousCurlOptions;
+    }
+});
+
+it('MidtransSandboxConfig menerima Sandbox key dengan is_production false atau string false serta menolak Production mode atau Production key', function () {
+    $originalKey = config('services.midtrans.server_key');
+    $originalIsProd = config('services.midtrans.is_production');
+
+    try {
+        $validator = new MidtransSandboxConfig;
+
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-sandbox-demo-123',
+            'services.midtrans.is_production' => false,
+        ]);
+        expect($validator->isProductionFlagEnabled())->toBeFalse()
+            ->and($validator->validatedSandboxServerKey())->toBe('SB-Mid-server-sandbox-demo-123');
+
+        config(['services.midtrans.is_production' => 'false']);
+        expect($validator->isProductionFlagEnabled())->toBeFalse()
+            ->and($validator->validatedSandboxServerKey())->toBe('SB-Mid-server-sandbox-demo-123');
+
+        config(['services.midtrans.is_production' => true]);
+        expect(fn () => $validator->validatedSandboxServerKey())
+            ->toThrow(PaymentGatewayException::class);
+
+        config(['services.midtrans.is_production' => 'true']);
+        expect(fn () => $validator->validatedSandboxServerKey())
+            ->toThrow(PaymentGatewayException::class);
+
+        $prodKey = 'Mid-server-production-secret-999';
+        config([
+            'services.midtrans.is_production' => false,
+            'services.midtrans.server_key' => $prodKey,
+        ]);
+        try {
+            $validator->validatedSandboxServerKey();
+            $this->fail('Expected PaymentGatewayException for production Server Key.');
+        } catch (PaymentGatewayException $e) {
+            expect($e->getMessage())->not->toContain($prodKey);
+        }
+    } finally {
+        config([
+            'services.midtrans.server_key' => $originalKey,
+            'services.midtrans.is_production' => $originalIsProd,
+        ]);
+    }
+});
+
+it('MidtransSnapClient menolak konfigurasi Production sebelum memanggil SDK atau mengirim request HTTP', function () {
+    $originalKey = config('services.midtrans.server_key');
+    $originalIsProd = config('services.midtrans.is_production');
+
+    $client = new class extends MidtransSnapClient
+    {
+        public int $httpCalls = 0;
+
+        protected function createRawSnapToken(array $params): string
+        {
+            $this->httpCalls++;
+
+            return 'should-not-be-called';
+        }
+
+        protected function fetchRawTransactionStatus(string $midtransOrderId): mixed
+        {
+            $this->httpCalls++;
+
+            return [];
+        }
+    };
+
+    try {
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-sandbox-demo-123',
+            'services.midtrans.is_production' => true,
+        ]);
+
+        expect(fn () => $client->getSnapToken(['transaction_details' => ['order_id' => 'ORD-1', 'gross_amount' => 10000]]))
+            ->toThrow(PaymentGatewayException::class);
+        expect(fn () => $client->getTransactionStatus('ORD-1'))
+            ->toThrow(PaymentGatewayException::class);
+
+        config([
+            'services.midtrans.server_key' => 'Mid-server-production-secret-999',
+            'services.midtrans.is_production' => false,
+        ]);
+
+        expect(fn () => $client->getSnapToken(['transaction_details' => ['order_id' => 'ORD-1', 'gross_amount' => 10000]]))
+            ->toThrow(PaymentGatewayException::class);
+        expect(fn () => $client->getTransactionStatus('ORD-1'))
+            ->toThrow(PaymentGatewayException::class);
+
+        expect($client->httpCalls)->toBe(0);
+    } finally {
+        config([
+            'services.midtrans.server_key' => $originalKey,
+            'services.midtrans.is_production' => $originalIsProd,
+        ]);
+    }
+});
+
+it('MidtransSandboxConfig mendukung signature_key terpisah (opaque) atau fallback ke Server Key, sementara API client tetap memakai Server Key', function () {
+    $originalKey = config('services.midtrans.server_key');
+    $originalSigKey = config('services.midtrans.signature_key');
+    $originalIsProd = config('services.midtrans.is_production');
+
+    try {
+        $validator = new MidtransSandboxConfig;
+
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-api-key-111',
+            'services.midtrans.signature_key' => 'opaque-signature-secret-222',
+            'services.midtrans.is_production' => false,
+        ]);
+
+        expect($validator->validatedSandboxServerKey())->toBe('SB-Mid-server-api-key-111')
+            ->and($validator->validatedSandboxSignatureSecret())->toBe('opaque-signature-secret-222');
+
+        // Empty signature_key falls back to validatedSandboxServerKey()
+        config(['services.midtrans.signature_key' => '   ']);
+        expect($validator->validatedSandboxSignatureSecret())->toBe('SB-Mid-server-api-key-111');
+
+        // Production mode rejects even when opaque signature_key is set and never leaks secret
+        $secret = 'opaque-secret-should-not-leak';
+        config([
+            'services.midtrans.is_production' => true,
+            'services.midtrans.signature_key' => $secret,
+        ]);
+        try {
+            $validator->validatedSandboxSignatureSecret();
+            $this->fail('Expected PaymentGatewayException when is_production is true.');
+        } catch (PaymentGatewayException $e) {
+            expect($e->getMessage())->not->toContain($secret);
+        }
+
+        // Empty signature_key + invalid/empty server_key rejects
+        config([
+            'services.midtrans.is_production' => false,
+            'services.midtrans.signature_key' => '',
+            'services.midtrans.server_key' => 'Mid-server-prod-key-999',
+        ]);
+        expect(fn () => $validator->validatedSandboxSignatureSecret())
+            ->toThrow(PaymentGatewayException::class);
+
+        // Verify MidtransSnapClient still uses Server Key, NOT signature_key, for Status API
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-api-key-111',
+            'services.midtrans.signature_key' => 'opaque-signature-secret-222',
+            'services.midtrans.is_production' => false,
+        ]);
+
+        $client = new class extends MidtransSnapClient
+        {
+            public ?string $capturedServerKey = null;
+
+            protected function fetchRawTransactionStatus(string $midtransOrderId): mixed
+            {
+                $this->capturedServerKey = Config::$serverKey;
+
+                return [
+                    'status_code' => '200',
+                    'order_id' => $midtransOrderId,
+                    'gross_amount' => '38000.00',
+                    'currency' => 'IDR',
+                    'transaction_status' => 'settlement',
+                ];
+            }
+        };
+
+        $client->getTransactionStatus('ORD-API-KEY-CHECK');
+        expect($client->capturedServerKey)->toBe('SB-Mid-server-api-key-111');
+    } finally {
+        config([
+            'services.midtrans.server_key' => $originalKey,
+            'services.midtrans.signature_key' => $originalSigKey,
+            'services.midtrans.is_production' => $originalIsProd,
+        ]);
     }
 });

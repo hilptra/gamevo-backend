@@ -25,6 +25,8 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
 
     public int $tries = 3;
 
+    public int $timeout = 60;
+
     public int $uniqueFor = 300;
 
     /**
@@ -264,5 +266,14 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
                 ]);
             }
         });
+    }
+
+    public function failed(Throwable $exception): void
+    {
+        Log::critical('ProcessTopUp job failed permanently and moved to failed_jobs', [
+            'order_id' => $this->order->id ?? null,
+            'order_number' => $this->order->order_number ?? null,
+            'exception_class' => $exception::class,
+        ]);
     }
 }

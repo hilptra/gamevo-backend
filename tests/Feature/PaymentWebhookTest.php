@@ -887,3 +887,137 @@ it('webhook valid menyamarkan signature_key pada log DB tanpa mengganggu verifik
     Queue::assertPushed(ProcessTopUp::class, 1);
     Log::shouldNotHaveReceived('warning');
 });
+
+it('webhook menolak request dengan HTTP 403 bila Midtrans is_production true atau Server Key berprefix Production', function () {
+    Queue::fake();
+    $originalKey = config('services.midtrans.server_key');
+    $originalIsProd = config('services.midtrans.is_production');
+
+    try {
+        [$order, $payment] = createOrderWithPendingPayment('ORD-WH-PROD-GUARD', 25000);
+
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-sandbox-demo-123',
+            'services.midtrans.is_production' => true,
+        ]);
+        $payload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+        $this->postJson('/api/webhooks/payment', $payload)->assertStatus(403);
+
+        config([
+            'services.midtrans.server_key' => 'Mid-server-production-secret-999',
+            'services.midtrans.is_production' => false,
+        ]);
+        $prodPayload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+        $this->postJson('/api/webhooks/payment', $prodPayload)->assertStatus(403);
+
+        expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
+            ->and($order->fresh()->status)->toBe('pending');
+        Queue::assertNothingPushed();
+    } finally {
+        config([
+            'services.midtrans.server_key' => $originalKey,
+            'services.midtrans.is_production' => $originalIsProd,
+        ]);
+    }
+});
+
+it('webhook mendukung legacy fallback ke Server Key saat MIDTRANS_SIGNATURE_KEY kosong dan menolak jika Server Key tidak valid', function () {
+    Queue::fake();
+    $originalKey = config('services.midtrans.server_key');
+    $originalSigKey = config('services.midtrans.signature_key');
+    $originalIsProd = config('services.midtrans.is_production');
+
+    try {
+        [$order, $payment] = createOrderWithPendingPayment('ORD-WH-LEGACY-FB', 25000);
+
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-legacy-001',
+            'services.midtrans.signature_key' => '',
+            'services.midtrans.is_production' => false,
+        ]);
+
+        $payload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+        $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+        expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+            ->and($order->fresh()->status)->toBe('paid');
+        Queue::assertPushed(ProcessTopUp::class, 1);
+
+        // Fallback must fail with 403 when both signature_key is empty and server_key is empty/invalid
+        [$order2, $payment2] = createOrderWithPendingPayment('ORD-WH-EMPTY-BOTH', 25000);
+        config([
+            'services.midtrans.server_key' => '',
+            'services.midtrans.signature_key' => '',
+        ]);
+        $invalidPayload = [
+            'order_id' => $order2->order_number,
+            'status_code' => '200',
+            'gross_amount' => '25000.00',
+            'transaction_status' => 'settlement',
+            'signature_key' => hash('sha512', $order2->order_number.'20025000.00'),
+        ];
+        $this->postJson('/api/webhooks/payment', $invalidPayload)->assertStatus(403);
+        expect($payment2->fresh()->status)->toBe(PaymentStatus::PENDING);
+    } finally {
+        config([
+            'services.midtrans.server_key' => $originalKey,
+            'services.midtrans.signature_key' => $originalSigKey,
+            'services.midtrans.is_production' => $originalIsProd,
+        ]);
+    }
+});
+
+it('webhook memverifikasi signature dengan MIDTRANS_SIGNATURE_KEY terpisah (opaque) serta menolak secret salah atau production mode', function () {
+    Queue::fake();
+    $originalKey = config('services.midtrans.server_key');
+    $originalSigKey = config('services.midtrans.signature_key');
+    $originalIsProd = config('services.midtrans.is_production');
+
+    try {
+        $serverKey = 'SB-Mid-server-api-only-001';
+        $separateSignatureSecret = 'opaque-sandbox-webhook-secret-xyz';
+
+        config([
+            'services.midtrans.server_key' => $serverKey,
+            'services.midtrans.signature_key' => $separateSignatureSecret,
+            'services.midtrans.is_production' => false,
+        ]);
+
+        [$order, $payment] = createOrderWithPendingPayment('ORD-WH-SEP-SECRET', 30000);
+
+        // Signing with wrong secret (including server_key when signature_key is set) must return 403
+        $wrongPayload = buildWebhookPayload($order->order_number, '30000.00', 'settlement');
+        $this->postJson('/api/webhooks/payment', $wrongPayload)->assertStatus(403);
+        expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING);
+
+        // Signing with separate opaque Signature Secret Key must succeed (SHA-512 + hash_equals)
+        $validPayload = $wrongPayload;
+        $validPayload['signature_key'] = hash(
+            'sha512',
+            $order->order_number.'200'.'30000.00'.$separateSignatureSecret
+        );
+
+        $this->postJson('/api/webhooks/payment', $validPayload)->assertStatus(200);
+        expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+            ->and($order->fresh()->status)->toBe('paid');
+        Queue::assertPushed(ProcessTopUp::class, 1);
+
+        // Production mode must still be rejected even when separate signature_key is provided
+        [$orderProd, $paymentProd] = createOrderWithPendingPayment('ORD-WH-SEP-PROD', 30000);
+        config(['services.midtrans.is_production' => true]);
+        $prodPayload = $validPayload;
+        $prodPayload['order_id'] = $orderProd->order_number;
+        $prodPayload['signature_key'] = hash(
+            'sha512',
+            $orderProd->order_number.'200'.'30000.00'.$separateSignatureSecret
+        );
+        $this->postJson('/api/webhooks/payment', $prodPayload)->assertStatus(403);
+        expect($paymentProd->fresh()->status)->toBe(PaymentStatus::PENDING);
+    } finally {
+        config([
+            'services.midtrans.server_key' => $originalKey,
+            'services.midtrans.signature_key' => $originalSigKey,
+            'services.midtrans.is_production' => $originalIsProd,
+        ]);
+    }
+});

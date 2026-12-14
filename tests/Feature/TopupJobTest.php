@@ -13,6 +13,7 @@ use App\Models\User;
 use App\Services\PaymentWebhookService;
 use App\Services\TopUp\ProvidesTopUpIdentity;
 use App\Services\TopUp\TopUpProviderInterface;
+use Illuminate\Support\Facades\Log;
 
 function createOrderWithStatus(string $status, ?PaymentStatus $paymentStatus = PaymentStatus::PAID): Order
 {
@@ -507,4 +508,46 @@ it('resolusi TopUpProviderInterface gagal secara eksplisit di production jika me
         config()->set('app.env', $originalConfigEnv);
         config()->set('services.topup.provider', $originalDriver);
     }
+});
+
+it('ProcessTopUp menetapkan timeout 60 di bawah retry_after database queue dan failed() hanya mencatat log kritis aman', function () {
+    Log::spy();
+
+    $order = createOrderWithStatus('processing', PaymentStatus::PAID);
+    $submittedAt = now()->subSeconds(5);
+
+    $transaction = TopUpTransaction::create([
+        'order_id' => $order->id,
+        'provider' => 'mock',
+        'idempotency_key' => "TOPUP-{$order->order_number}",
+        'status' => 'in_flight',
+        'attempt_count' => 1,
+        'submitted_at' => $submittedAt,
+        'reconciliation_required' => true,
+    ]);
+
+    $job = new ProcessTopUp($order);
+    $retryAfter = (int) config('queue.connections.database.retry_after');
+
+    expect($job->timeout)->toBe(60)
+        ->and($job->timeout)->toBeLessThan($retryAfter);
+
+    $sensitiveException = new InvalidTopUpProviderException('secret-credential-should-not-be-logged');
+    $job->failed($sensitiveException);
+
+    Log::shouldHaveReceived('critical')
+        ->once()
+        ->withArgs(function (string $message, array $context) use ($order): bool {
+            return $message === 'ProcessTopUp job failed permanently and moved to failed_jobs'
+                && ($context['order_id'] ?? null) === $order->id
+                && ($context['order_number'] ?? null) === $order->order_number
+                && ($context['exception_class'] ?? null) === InvalidTopUpProviderException::class
+                && ! str_contains((string) json_encode($context), 'secret-credential-should-not-be-logged');
+        });
+
+    $freshTransaction = $transaction->fresh();
+    expect($freshTransaction->status)->toBe('in_flight')
+        ->and($freshTransaction->reconciliation_required)->toBeTrue()
+        ->and($freshTransaction->submitted_at->toDateTimeString())->toBe($submittedAt->toDateTimeString())
+        ->and($order->fresh()->status)->toBe('processing');
 });

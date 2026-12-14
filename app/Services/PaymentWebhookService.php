@@ -3,16 +3,22 @@
 namespace App\Services;
 
 use App\Enums\PaymentStatus;
+use App\Exceptions\PaymentGatewayException;
 use App\Jobs\ProcessTopUp;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\PaymentWebhookLog;
 use App\Models\TopUpTransaction;
+use App\Services\Midtrans\MidtransSandboxConfig;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class PaymentWebhookService
 {
+    public function __construct(
+        private ?MidtransSandboxConfig $sandboxConfig = null,
+    ) {}
+
     public function hasRequiredFields(array $payload): bool
     {
         foreach (['order_id', 'status_code', 'signature_key', 'transaction_status'] as $field) {
@@ -41,8 +47,9 @@ class PaymentWebhookService
             return false;
         }
 
-        $serverKey = (string) config('services.midtrans.server_key');
-        if ($serverKey === '') {
+        try {
+            $signatureSecret = ($this->sandboxConfig ??= new MidtransSandboxConfig)->validatedSandboxSignatureSecret();
+        } catch (PaymentGatewayException) {
             return false;
         }
 
@@ -51,7 +58,7 @@ class PaymentWebhookService
             $payload['order_id'].
             $payload['status_code'].
             $payload['gross_amount'].
-            $serverKey
+            $signatureSecret
         );
 
         return hash_equals($expectedSignature, (string) $payload['signature_key']);
