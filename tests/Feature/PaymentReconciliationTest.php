@@ -806,7 +806,7 @@ it('MidtransSnapClient::getSnapToken dan getTransactionStatus menerapkan timeout
     }
 });
 
-it('MidtransSandboxConfig menerima Sandbox key dengan is_production false atau string false serta menolak Production mode atau Production key', function () {
+it('MidtransSandboxConfig menerima Sandbox key format lama maupun dashboard terbaru saat is_production false serta menolak Production mode atau Client Key nyasar', function () {
     $originalKey = config('services.midtrans.server_key');
     $originalIsProd = config('services.midtrans.is_production');
 
@@ -820,7 +820,17 @@ it('MidtransSandboxConfig menerima Sandbox key dengan is_production false atau s
         expect($validator->isProductionFlagEnabled())->toBeFalse()
             ->and($validator->validatedSandboxServerKey())->toBe('SB-Mid-server-sandbox-demo-123');
 
-        config(['services.midtrans.is_production' => 'false']);
+        // New Midtrans Sandbox Dashboard format (Mid-server-... or generated Server Key)
+        config(['services.midtrans.server_key' => 'Mid-server-new-sandbox-demo-123']);
+        expect($validator->validatedSandboxServerKey())->toBe('Mid-server-new-sandbox-demo-123');
+
+        config(['services.midtrans.server_key' => 'generated-sandbox-server-key-xyz']);
+        expect($validator->validatedSandboxServerKey())->toBe('generated-sandbox-server-key-xyz');
+
+        config([
+            'services.midtrans.server_key' => 'SB-Mid-server-sandbox-demo-123',
+            'services.midtrans.is_production' => 'false',
+        ]);
         expect($validator->isProductionFlagEnabled())->toBeFalse()
             ->and($validator->validatedSandboxServerKey())->toBe('SB-Mid-server-sandbox-demo-123');
 
@@ -832,16 +842,17 @@ it('MidtransSandboxConfig menerima Sandbox key dengan is_production false atau s
         expect(fn () => $validator->validatedSandboxServerKey())
             ->toThrow(PaymentGatewayException::class);
 
-        $prodKey = 'Mid-server-production-secret-999';
+        // Misplaced Client Key on backend must be rejected without leaking the key
+        $misplacedClientKey = 'Mid-client-should-not-be-server-key';
         config([
             'services.midtrans.is_production' => false,
-            'services.midtrans.server_key' => $prodKey,
+            'services.midtrans.server_key' => $misplacedClientKey,
         ]);
         try {
             $validator->validatedSandboxServerKey();
-            $this->fail('Expected PaymentGatewayException for production Server Key.');
+            $this->fail('Expected PaymentGatewayException for misplaced Client Key.');
         } catch (PaymentGatewayException $e) {
-            expect($e->getMessage())->not->toContain($prodKey);
+            expect($e->getMessage())->not->toContain($misplacedClientKey);
         }
     } finally {
         config([
@@ -851,7 +862,7 @@ it('MidtransSandboxConfig menerima Sandbox key dengan is_production false atau s
     }
 });
 
-it('MidtransSnapClient menolak konfigurasi Production sebelum memanggil SDK atau mengirim request HTTP', function () {
+it('MidtransSnapClient menolak konfigurasi Production dan Client Key nyasar sebelum memanggil SDK atau mengirim request HTTP', function () {
     $originalKey = config('services.midtrans.server_key');
     $originalIsProd = config('services.midtrans.is_production');
 
@@ -876,7 +887,7 @@ it('MidtransSnapClient menolak konfigurasi Production sebelum memanggil SDK atau
 
     try {
         config([
-            'services.midtrans.server_key' => 'SB-Mid-server-sandbox-demo-123',
+            'services.midtrans.server_key' => 'Mid-server-new-sandbox-demo-123',
             'services.midtrans.is_production' => true,
         ]);
 
@@ -886,7 +897,7 @@ it('MidtransSnapClient menolak konfigurasi Production sebelum memanggil SDK atau
             ->toThrow(PaymentGatewayException::class);
 
         config([
-            'services.midtrans.server_key' => 'Mid-server-production-secret-999',
+            'services.midtrans.server_key' => 'Mid-client-misplaced-key-999',
             'services.midtrans.is_production' => false,
         ]);
 
@@ -904,7 +915,7 @@ it('MidtransSnapClient menolak konfigurasi Production sebelum memanggil SDK atau
     }
 });
 
-it('MidtransSandboxConfig mendukung signature_key terpisah (opaque) atau fallback ke Server Key, sementara API client tetap memakai Server Key', function () {
+it('MidtransSandboxConfig mendukung signature_key terpisah (opaque atau Mid-server-) serta fallback ke Server Key, sementara API client tetap memakai Server Key', function () {
     $originalKey = config('services.midtrans.server_key');
     $originalSigKey = config('services.midtrans.signature_key');
     $originalIsProd = config('services.midtrans.is_production');
@@ -913,20 +924,20 @@ it('MidtransSandboxConfig mendukung signature_key terpisah (opaque) atau fallbac
         $validator = new MidtransSandboxConfig;
 
         config([
-            'services.midtrans.server_key' => 'SB-Mid-server-api-key-111',
-            'services.midtrans.signature_key' => 'opaque-signature-secret-222',
+            'services.midtrans.server_key' => 'generated-sandbox-api-key-111',
+            'services.midtrans.signature_key' => 'Mid-server-sandbox-signature-222',
             'services.midtrans.is_production' => false,
         ]);
 
-        expect($validator->validatedSandboxServerKey())->toBe('SB-Mid-server-api-key-111')
-            ->and($validator->validatedSandboxSignatureSecret())->toBe('opaque-signature-secret-222');
+        expect($validator->validatedSandboxServerKey())->toBe('generated-sandbox-api-key-111')
+            ->and($validator->validatedSandboxSignatureSecret())->toBe('Mid-server-sandbox-signature-222');
 
         // Empty signature_key falls back to validatedSandboxServerKey()
         config(['services.midtrans.signature_key' => '   ']);
-        expect($validator->validatedSandboxSignatureSecret())->toBe('SB-Mid-server-api-key-111');
+        expect($validator->validatedSandboxSignatureSecret())->toBe('generated-sandbox-api-key-111');
 
-        // Production mode rejects even when opaque signature_key is set and never leaks secret
-        $secret = 'opaque-secret-should-not-leak';
+        // Production mode rejects even when signature_key is set and never leaks secret
+        $secret = 'Mid-server-secret-should-not-leak';
         config([
             'services.midtrans.is_production' => true,
             'services.midtrans.signature_key' => $secret,
@@ -938,19 +949,19 @@ it('MidtransSandboxConfig mendukung signature_key terpisah (opaque) atau fallbac
             expect($e->getMessage())->not->toContain($secret);
         }
 
-        // Empty signature_key + invalid/empty server_key rejects
+        // Empty signature_key + misplaced client key rejects
         config([
             'services.midtrans.is_production' => false,
             'services.midtrans.signature_key' => '',
-            'services.midtrans.server_key' => 'Mid-server-prod-key-999',
+            'services.midtrans.server_key' => 'Mid-client-misplaced-999',
         ]);
         expect(fn () => $validator->validatedSandboxSignatureSecret())
             ->toThrow(PaymentGatewayException::class);
 
         // Verify MidtransSnapClient still uses Server Key, NOT signature_key, for Status API
         config([
-            'services.midtrans.server_key' => 'SB-Mid-server-api-key-111',
-            'services.midtrans.signature_key' => 'opaque-signature-secret-222',
+            'services.midtrans.server_key' => 'generated-sandbox-api-key-111',
+            'services.midtrans.signature_key' => 'Mid-server-sandbox-signature-222',
             'services.midtrans.is_production' => false,
         ]);
 
@@ -973,7 +984,7 @@ it('MidtransSandboxConfig mendukung signature_key terpisah (opaque) atau fallbac
         };
 
         $client->getTransactionStatus('ORD-API-KEY-CHECK');
-        expect($client->capturedServerKey)->toBe('SB-Mid-server-api-key-111');
+        expect($client->capturedServerKey)->toBe('generated-sandbox-api-key-111');
     } finally {
         config([
             'services.midtrans.server_key' => $originalKey,

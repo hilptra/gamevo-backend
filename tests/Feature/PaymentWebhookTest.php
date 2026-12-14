@@ -888,7 +888,7 @@ it('webhook valid menyamarkan signature_key pada log DB tanpa mengganggu verifik
     Log::shouldNotHaveReceived('warning');
 });
 
-it('webhook menolak request dengan HTTP 403 bila Midtrans is_production true atau Server Key berprefix Production', function () {
+it('webhook menolak request dengan HTTP 403 bila Midtrans is_production true atau Server Key merupakan Client Key yang salah tempat', function () {
     Queue::fake();
     $originalKey = config('services.midtrans.server_key');
     $originalIsProd = config('services.midtrans.is_production');
@@ -897,18 +897,18 @@ it('webhook menolak request dengan HTTP 403 bila Midtrans is_production true ata
         [$order, $payment] = createOrderWithPendingPayment('ORD-WH-PROD-GUARD', 25000);
 
         config([
-            'services.midtrans.server_key' => 'SB-Mid-server-sandbox-demo-123',
+            'services.midtrans.server_key' => 'Mid-server-sandbox-demo-123',
             'services.midtrans.is_production' => true,
         ]);
         $payload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
         $this->postJson('/api/webhooks/payment', $payload)->assertStatus(403);
 
         config([
-            'services.midtrans.server_key' => 'Mid-server-production-secret-999',
+            'services.midtrans.server_key' => 'Mid-client-misplaced-secret-999',
             'services.midtrans.is_production' => false,
         ]);
-        $prodPayload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
-        $this->postJson('/api/webhooks/payment', $prodPayload)->assertStatus(403);
+        $misplacedPayload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+        $this->postJson('/api/webhooks/payment', $misplacedPayload)->assertStatus(403);
 
         expect($payment->fresh()->status)->toBe(PaymentStatus::PENDING)
             ->and($order->fresh()->status)->toBe('pending');

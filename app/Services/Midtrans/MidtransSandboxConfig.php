@@ -19,6 +19,7 @@ class MidtransSandboxConfig
 
     /**
      * Validate that Midtrans is strictly configured for Sandbox mode and return the Server Key.
+     * Supports both legacy Sandbox keys (SB-Mid-server-...) and newer Sandbox dashboard keys.
      *
      * @throws PaymentGatewayException
      */
@@ -35,9 +36,9 @@ class MidtransSandboxConfig
             throw new PaymentGatewayException('Konfigurasi Midtrans Server Key belum tersedia.');
         }
 
-        if (str_starts_with($serverKey, 'Mid-server-')) {
+        if ($this->isClientKeyFormat($serverKey) || preg_match('/\s/', $serverKey) === 1) {
             throw new PaymentGatewayException(
-                'Server Key Midtrans Production tidak diizinkan. Gunakan Server Key Midtrans Sandbox.'
+                'Konfigurasi Midtrans Server Key tidak valid. Jangan gunakan Client Key atau nilai yang tidak sesuai.'
             );
         }
 
@@ -60,9 +61,21 @@ class MidtransSandboxConfig
 
         $signatureKey = trim((string) config('services.midtrans.signature_key', ''));
         if ($signatureKey !== '') {
+            if ($this->isClientKeyFormat($signatureKey) || preg_match('/\s/', $signatureKey) === 1) {
+                throw new PaymentGatewayException(
+                    'Konfigurasi Midtrans Signature Secret Key tidak valid.'
+                );
+            }
+
             return $signatureKey;
         }
 
         return $this->validatedSandboxServerKey();
+    }
+
+    private function isClientKeyFormat(string $key): bool
+    {
+        return str_starts_with($key, 'Mid-client-')
+            || str_starts_with($key, 'SB-Mid-client-');
     }
 }
