@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Api\Auth\EmailVerificationController;
 use App\Http\Controllers\Api\Auth\LoginController;
 use App\Http\Controllers\Api\Auth\PasswordResetController;
@@ -76,4 +77,11 @@ Route::get('products', [ProductController::class, 'index'])->middleware('throttl
 // Webhook
 Route::post('webhooks/payment', [PaymentWebhookController::class, 'handle'])
     ->middleware('throttle:webhooks');
+
+// Admin Routes
+Route::prefix('admin')
+    ->middleware(['auth:sanctum', 'admin', 'throttle:admin'])
+    ->group(function () {
+        Route::get('dashboard', [AdminDashboardController::class, 'show']);
+    });
 
