@@ -7,6 +7,7 @@ use App\Models\PaymentWebhookLog;
 use App\Services\PaymentWebhookService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 
 class PaymentWebhookController extends Controller
 {
@@ -47,12 +48,21 @@ class PaymentWebhookController extends Controller
 
         $log = PaymentWebhookLog::create([
             'source' => 'midtrans',
-            'payload' => $payload,
+            'payload' => $this->sanitizePayloadForLog($payload),
             'signature_valid' => false,
             'processed' => false,
         ]);
 
         if (! $this->webhookService->isValidSignature($payload)) {
+            $orderId = isset($payload['order_id']) && is_string($payload['order_id'])
+                ? trim($payload['order_id'])
+                : null;
+
+            Log::warning('Midtrans webhook invalid signature', [
+                'webhook_log_id' => $log->id,
+                'order_id' => $orderId !== '' ? $orderId : null,
+            ]);
+
             return response()->json(['message' => 'Invalid signature.'], 403);
         }
 
@@ -69,5 +79,20 @@ class PaymentWebhookController extends Controller
             'invalid_currency' => response()->json(['message' => 'Invalid transaction currency.'], 422),
             default => response()->json(['message' => 'Webhook processed.']),
         };
+    }
+
+    /**
+     * Redact raw signature_key before storing webhook payloads while keeping diagnostic fields intact.
+     *
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function sanitizePayloadForLog(array $payload): array
+    {
+        if (array_key_exists('signature_key', $payload)) {
+            $payload['signature_key'] = '[REDACTED]';
+        }
+
+        return $payload;
     }
 }

@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Services\PaymentWebhookService;
 use App\Services\TopUp\TopUpProviderInterface;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 
 function buildWebhookPayload(
@@ -66,14 +67,37 @@ function createOrderWithPendingPayment(string $orderNumber, float $amount = 2000
     return [$order, $payment];
 }
 
-it('menolak webhook dengan signature tidak valid', function () {
+it('menolak webhook dengan signature tidak valid, menyamarkan signature pada log DB, dan mencatat warning aman', function () {
+    Log::spy();
+
     $payload = buildWebhookPayload('ORD-TEST-001', '20000.00');
-    $payload['signature_key'] = 'signature-palsu';
+    $payload['signature_key'] = 'signature-palsu-rahasia';
 
     $response = $this->postJson('/api/webhooks/payment', $payload);
 
     $response->assertStatus(403);
-    $this->assertDatabaseHas('payment_webhook_logs', ['signature_valid' => false]);
+
+    $log = PaymentWebhookLog::latest('id')->first();
+    expect($log)->not->toBeNull()
+        ->and($log->signature_valid)->toBeFalse()
+        ->and($log->processed)->toBeFalse()
+        ->and($log->payload['order_id'] ?? null)->toBe('ORD-TEST-001')
+        ->and($log->payload['status_code'] ?? null)->toBe('200')
+        ->and($log->payload['gross_amount'] ?? null)->toBe('20000.00')
+        ->and($log->payload['transaction_status'] ?? null)->toBe('settlement')
+        ->and($log->payload['payment_type'] ?? null)->toBe('bank_transfer')
+        ->and($log->payload['signature_key'] ?? null)->toBe('[REDACTED]')
+        ->and(json_encode($log->payload))->not->toContain('signature-palsu-rahasia');
+
+    Log::shouldHaveReceived('warning')
+        ->once()
+        ->withArgs(function (string $message, array $context) use ($log): bool {
+            return $message === 'Midtrans webhook invalid signature'
+                && ($context['webhook_log_id'] ?? null) === $log->id
+                && ($context['order_id'] ?? null) === 'ORD-TEST-001'
+                && ! array_key_exists('signature_key', $context)
+                && ! str_contains((string) json_encode($context), 'signature-palsu-rahasia');
+        });
 });
 
 it('menolak webhook dengan field wajib yang tidak lengkap', function () {
@@ -838,3 +862,28 @@ it('menolak payload webhook dengan tipe non-string atau non-numeric dengan HTTP 
     'gross_amount negative' => ['gross_amount', '-25000.00'],
     'gross_amount scientific' => ['gross_amount', '2.5e4'],
 ]);
+
+it('webhook valid menyamarkan signature_key pada log DB tanpa mengganggu verifikasi maupun pemrosesan', function () {
+    Queue::fake();
+    Log::spy();
+    [$order, $payment] = createOrderWithPendingPayment('ORD-SIG-SAN-001', 25000);
+
+    $payload = buildWebhookPayload($order->order_number, '25000.00', 'settlement');
+    $rawSignature = $payload['signature_key'];
+
+    $this->postJson('/api/webhooks/payment', $payload)->assertStatus(200);
+
+    $log = PaymentWebhookLog::latest('id')->first();
+    expect($log)->not->toBeNull()
+        ->and($log->signature_valid)->toBeTrue()
+        ->and($log->processed)->toBeTrue()
+        ->and($log->payload['signature_key'] ?? null)->toBe('[REDACTED]')
+        ->and($log->payload['order_id'] ?? null)->toBe($order->order_number)
+        ->and(json_encode($log->payload))->not->toContain($rawSignature);
+
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe('paid');
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
+    Log::shouldNotHaveReceived('warning');
+});
