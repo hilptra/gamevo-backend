@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\Admin\AdminGameController;
 use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Api\Auth\EmailVerificationController;
 use App\Http\Controllers\Api\Auth\LoginController;
@@ -83,5 +84,12 @@ Route::prefix('admin')
     ->middleware(['auth:sanctum', 'admin', 'throttle:admin'])
     ->group(function () {
         Route::get('dashboard', [AdminDashboardController::class, 'show']);
+
+        Route::get('games', [AdminGameController::class, 'index']);
+        Route::post('games', [AdminGameController::class, 'store']);
+        Route::get('games/{game}', [AdminGameController::class, 'show'])->whereNumber('game');
+        Route::match(['put', 'patch'], 'games/{game}', [AdminGameController::class, 'update'])->whereNumber('game');
+        Route::patch('games/{game}/status', [AdminGameController::class, 'updateStatus'])->whereNumber('game');
+        Route::delete('games/{game}', [AdminGameController::class, 'destroy'])->whereNumber('game');
     });
 
