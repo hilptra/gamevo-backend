@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\Admin\AdminGameController;
+use App\Http\Controllers\Api\Admin\AdminProductController;
 use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Api\Auth\EmailVerificationController;
 use App\Http\Controllers\Api\Auth\LoginController;
@@ -91,5 +92,12 @@ Route::prefix('admin')
         Route::match(['put', 'patch'], 'games/{game}', [AdminGameController::class, 'update'])->whereNumber('game');
         Route::patch('games/{game}/status', [AdminGameController::class, 'updateStatus'])->whereNumber('game');
         Route::delete('games/{game}', [AdminGameController::class, 'destroy'])->whereNumber('game');
+
+        Route::get('products', [AdminProductController::class, 'index']);
+        Route::post('products', [AdminProductController::class, 'store']);
+        Route::get('products/{product}', [AdminProductController::class, 'show'])->whereNumber('product');
+        Route::match(['put', 'patch'], 'products/{product}', [AdminProductController::class, 'update'])->whereNumber('product');
+        Route::patch('products/{product}/status', [AdminProductController::class, 'updateStatus'])->whereNumber('product');
+        Route::delete('products/{product}', [AdminProductController::class, 'destroy'])->whereNumber('product');
     });
 
