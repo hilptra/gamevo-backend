@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\Admin\AdminAuditLogController;
 use App\Http\Controllers\Api\Admin\AdminGameController;
 use App\Http\Controllers\Api\Admin\AdminOrderController;
 use App\Http\Controllers\Api\Admin\AdminPaymentController;
@@ -115,5 +116,7 @@ Route::prefix('admin')
 
         Route::get('users', [AdminUserController::class, 'index']);
         Route::get('users/{user}', [AdminUserController::class, 'show'])->whereNumber('user');
+
+        Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
     });
 
