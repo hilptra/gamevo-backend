@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\Admin\AdminGameController;
 use App\Http\Controllers\Api\Admin\AdminOrderController;
 use App\Http\Controllers\Api\Admin\AdminPaymentController;
 use App\Http\Controllers\Api\Admin\AdminProductController;
+use App\Http\Controllers\Api\Admin\AdminTopUpController;
 use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Api\Auth\EmailVerificationController;
 use App\Http\Controllers\Api\Auth\LoginController;
@@ -107,5 +108,8 @@ Route::prefix('admin')
 
         Route::get('payments', [AdminPaymentController::class, 'index']);
         Route::get('payments/{payment}', [AdminPaymentController::class, 'show'])->whereNumber('payment');
+
+        Route::get('top-ups', [AdminTopUpController::class, 'index']);
+        Route::get('top-ups/{topUpTransaction}', [AdminTopUpController::class, 'show'])->whereNumber('topUpTransaction');
     });
 
