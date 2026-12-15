@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\Admin\AdminGameController;
+use App\Http\Controllers\Api\Admin\AdminOrderController;
 use App\Http\Controllers\Api\Admin\AdminProductController;
 use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Api\Auth\EmailVerificationController;
@@ -99,5 +100,8 @@ Route::prefix('admin')
         Route::match(['put', 'patch'], 'products/{product}', [AdminProductController::class, 'update'])->whereNumber('product');
         Route::patch('products/{product}/status', [AdminProductController::class, 'updateStatus'])->whereNumber('product');
         Route::delete('products/{product}', [AdminProductController::class, 'destroy'])->whereNumber('product');
+
+        Route::get('orders', [AdminOrderController::class, 'index']);
+        Route::get('orders/{order}', [AdminOrderController::class, 'show'])->whereNumber('order');
     });
 
