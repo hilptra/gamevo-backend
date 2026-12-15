@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\Admin\AdminGameController;
 use App\Http\Controllers\Api\Admin\AdminOrderController;
+use App\Http\Controllers\Api\Admin\AdminPaymentController;
 use App\Http\Controllers\Api\Admin\AdminProductController;
 use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
 use App\Http\Controllers\Api\Auth\EmailVerificationController;
@@ -103,5 +104,8 @@ Route::prefix('admin')
 
         Route::get('orders', [AdminOrderController::class, 'index']);
         Route::get('orders/{order}', [AdminOrderController::class, 'show'])->whereNumber('order');
+
+        Route::get('payments', [AdminPaymentController::class, 'index']);
+        Route::get('payments/{payment}', [AdminPaymentController::class, 'show'])->whereNumber('payment');
     });
 
