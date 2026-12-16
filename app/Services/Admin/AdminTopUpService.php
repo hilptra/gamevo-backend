@@ -6,6 +6,7 @@ use App\Models\TopUpTransaction;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\Cache;
 
 class AdminTopUpService
 {
@@ -147,14 +148,18 @@ class AdminTopUpService
      */
     private function getFilterOptions(): array
     {
-        $providers = TopUpTransaction::query()
-            ->whereNotNull('provider')
-            ->where('provider', '!=', '')
-            ->distinct()
-            ->orderBy('provider')
-            ->pluck('provider')
-            ->values()
-            ->all();
+        $providers = Cache::remember(
+            'admin:top_ups:filter_options:providers',
+            now()->addSeconds(30),
+            static fn (): array => TopUpTransaction::query()
+                ->whereNotNull('provider')
+                ->where('provider', '!=', '')
+                ->distinct()
+                ->orderBy('provider')
+                ->pluck('provider')
+                ->values()
+                ->all()
+        );
 
         return [
             'statuses' => self::STATUSES,

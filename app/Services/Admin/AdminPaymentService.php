@@ -7,6 +7,7 @@ use App\Models\Payment;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\Cache;
 
 class AdminPaymentService
 {
@@ -174,14 +175,18 @@ class AdminPaymentService
      */
     private function getFilterOptions(): array
     {
-        $paymentMethods = Payment::query()
-            ->whereNotNull('payment_method')
-            ->where('payment_method', '!=', '')
-            ->distinct()
-            ->orderBy('payment_method')
-            ->pluck('payment_method')
-            ->values()
-            ->all();
+        $paymentMethods = Cache::remember(
+            'admin:payments:filter_options:methods',
+            now()->addSeconds(30),
+            static fn (): array => Payment::query()
+                ->whereNotNull('payment_method')
+                ->where('payment_method', '!=', '')
+                ->distinct()
+                ->orderBy('payment_method')
+                ->pluck('payment_method')
+                ->values()
+                ->all()
+        );
 
         return [
             'statuses' => array_map(

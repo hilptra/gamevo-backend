@@ -7,6 +7,7 @@ use App\Models\User;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Facades\Cache;
 
 class AdminAuditLogService
 {
@@ -64,36 +65,40 @@ class AdminAuditLogService
 
         return [
             'audit_logs' => $query->paginate($perPage),
-            'filters' => [
-                'actions' => AdminAuditLog::query()
-                    ->select('action')
-                    ->distinct()
-                    ->orderBy('action')
-                    ->pluck('action')
-                    ->values()
-                    ->all(),
-                'target_types' => AdminAuditLog::query()
-                    ->whereNotNull('target_type')
-                    ->select('target_type')
-                    ->distinct()
-                    ->orderBy('target_type')
-                    ->pluck('target_type')
-                    ->values()
-                    ->all(),
-                'admins' => User::query()
-                    ->select(['id', 'name', 'email'])
-                    ->whereIn('id', AdminAuditLog::query()->select('admin_user_id')->distinct())
-                    ->orderBy('name')
-                    ->orderBy('id')
-                    ->get()
-                    ->map(static fn (User $admin): array => [
-                        'id' => $admin->id,
-                        'name' => $admin->name,
-                        'email' => $admin->email,
-                    ])
-                    ->values()
-                    ->all(),
-            ],
+            'filters' => Cache::remember(
+                'admin:audit_logs:filter_options',
+                now()->addSeconds(30),
+                static fn (): array => [
+                    'actions' => AdminAuditLog::query()
+                        ->select('action')
+                        ->distinct()
+                        ->orderBy('action')
+                        ->pluck('action')
+                        ->values()
+                        ->all(),
+                    'target_types' => AdminAuditLog::query()
+                        ->whereNotNull('target_type')
+                        ->select('target_type')
+                        ->distinct()
+                        ->orderBy('target_type')
+                        ->pluck('target_type')
+                        ->values()
+                        ->all(),
+                    'admins' => User::query()
+                        ->select(['id', 'name', 'email'])
+                        ->whereIn('id', AdminAuditLog::query()->select('admin_user_id')->distinct())
+                        ->orderBy('name')
+                        ->orderBy('id')
+                        ->get()
+                        ->map(static fn (User $admin): array => [
+                            'id' => $admin->id,
+                            'name' => $admin->name,
+                            'email' => $admin->email,
+                        ])
+                        ->values()
+                        ->all(),
+                ]
+            ),
         ];
     }
 

@@ -9,6 +9,7 @@ use App\Models\Payment;
 use App\Models\TopUpTransaction;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class AdminDashboardService
@@ -83,76 +84,100 @@ class AdminDashboardService
         $endUtc = $toDate->endOfDay()->utc();
         $offsetSeconds = (int) $fromDate->offset;
 
-        $summary = $this->computeSummaryForRange($startUtc, $endUtc);
-        $comparison = null;
+        $compareFromStr = isset($filters['compare_from']) && is_string($filters['compare_from'])
+            ? $filters['compare_from']
+            : null;
+        $compareToStr = isset($filters['compare_to']) && is_string($filters['compare_to'])
+            ? $filters['compare_to']
+            : null;
 
-        if (
-            isset($filters['compare_from'], $filters['compare_to'])
-            && is_string($filters['compare_from'])
-            && is_string($filters['compare_to'])
-        ) {
-            $compareFrom = CarbonImmutable::createFromFormat('Y-m-d', $filters['compare_from'], $timezone)->startOfDay();
-            $compareTo = CarbonImmutable::createFromFormat('Y-m-d', $filters['compare_to'], $timezone)->startOfDay();
-            $compareSummary = $this->computeSummaryForRange(
-                $compareFrom->startOfDay()->utc(),
-                $compareTo->endOfDay()->utc()
-            );
+        $cacheKey = 'admin:dashboard:metrics:'.md5(json_encode([
+            $startUtc->format('Y-m-d H:i:s'),
+            $endUtc->format('Y-m-d H:i:s'),
+            $compareFromStr,
+            $compareToStr,
+            $groupBy,
+            $timezone,
+        ], JSON_THROW_ON_ERROR));
 
-            $comparison = [
-                'from' => $compareFrom->toDateString(),
-                'to' => $compareTo->toDateString(),
-                'metrics' => $this->buildComparisonMetrics($summary, $compareSummary),
-            ];
-        }
+        return Cache::remember($cacheKey, now()->addSeconds(20), function () use (
+            $fromDate,
+            $toDate,
+            $startUtc,
+            $endUtc,
+            $offsetSeconds,
+            $groupBy,
+            $timezone,
+            $compareFromStr,
+            $compareToStr
+        ): array {
+            $summary = $this->computeSummaryForRange($startUtc, $endUtc);
+            $comparison = null;
 
-        $buckets = $this->buildBucketSkeleton($fromDate, $toDate, $groupBy);
-        $revenueSeries = $this->computeRevenueSeries($buckets, $startUtc, $endUtc, $groupBy, $offsetSeconds, $timezone);
-        $transactionSeries = $this->computeTransactionSeries($buckets, $startUtc, $endUtc, $groupBy, $offsetSeconds, $timezone);
-        $bestSelling = $this->computeBestSelling($startUtc, $endUtc);
+            if ($compareFromStr !== null && $compareToStr !== null) {
+                $compareFrom = CarbonImmutable::createFromFormat('Y-m-d', $compareFromStr, $timezone)->startOfDay();
+                $compareTo = CarbonImmutable::createFromFormat('Y-m-d', $compareToStr, $timezone)->startOfDay();
+                $compareSummary = $this->computeSummaryForRange(
+                    $compareFrom->startOfDay()->utc(),
+                    $compareTo->endOfDay()->utc()
+                );
 
-        return [
-            'filters' => [
-                'from' => $fromDate->toDateString(),
-                'to' => $toDate->toDateString(),
-                'compare_from' => $comparison['from'] ?? null,
-                'compare_to' => $comparison['to'] ?? null,
-                'group_by' => $groupBy,
-                'timezone' => $timezone,
-            ],
-            // Backward-compatible top-level summary fields from Phase 6A.1
-            'total_orders' => $summary['total_orders'],
-            'orders_by_status' => $summary['orders_by_status'],
-            'total_revenue' => $summary['total_revenue'],
-            'payments_needing_reconciliation' => $summary['payments_needing_reconciliation'],
-            'top_ups_needing_reconciliation' => $summary['top_ups_needing_reconciliation'],
-            'top_ups_by_status' => $summary['top_ups_by_status'],
-            'summary' => [
+                $comparison = [
+                    'from' => $compareFrom->toDateString(),
+                    'to' => $compareTo->toDateString(),
+                    'metrics' => $this->buildComparisonMetrics($summary, $compareSummary),
+                ];
+            }
+
+            $buckets = $this->buildBucketSkeleton($fromDate, $toDate, $groupBy);
+            $revenueSeries = $this->computeRevenueSeries($buckets, $startUtc, $endUtc, $groupBy, $offsetSeconds, $timezone);
+            $transactionSeries = $this->computeTransactionSeries($buckets, $startUtc, $endUtc, $groupBy, $offsetSeconds, $timezone);
+            $bestSelling = $this->computeBestSelling($startUtc, $endUtc);
+
+            return [
+                'filters' => [
+                    'from' => $fromDate->toDateString(),
+                    'to' => $toDate->toDateString(),
+                    'compare_from' => $comparison['from'] ?? null,
+                    'compare_to' => $comparison['to'] ?? null,
+                    'group_by' => $groupBy,
+                    'timezone' => $timezone,
+                ],
+                // Backward-compatible top-level summary fields from Phase 6A.1
                 'total_orders' => $summary['total_orders'],
+                'orders_by_status' => $summary['orders_by_status'],
                 'total_revenue' => $summary['total_revenue'],
-                'successful_top_ups' => $summary['successful_top_ups'],
                 'payments_needing_reconciliation' => $summary['payments_needing_reconciliation'],
                 'top_ups_needing_reconciliation' => $summary['top_ups_needing_reconciliation'],
-                'comparison' => $comparison,
-            ],
-            'charts' => [
-                'revenue_over_time' => $revenueSeries,
-                'transaction_trends' => $transactionSeries,
-                'payment_comparison' => $summary['payments_by_status'],
-                'top_up_trends' => $summary['top_ups_by_status'],
-                'best_selling_games' => $bestSelling['games'],
-                'best_selling_products' => $bestSelling['products'],
-                'order_status_distribution' => $summary['orders_by_status'],
-            ],
-            'widgets' => [
-                'recent_orders' => $this->fetchRecentOrders($startUtc, $endUtc),
-                'payment_status_summary' => $summary['payments_by_status'],
-                'top_up_status_summary' => $summary['top_ups_by_status'],
-                'attention_items' => $this->fetchAttentionItems($startUtc, $endUtc),
-                'best_selling_games' => $bestSelling['games'],
-                'best_selling_products' => $bestSelling['products'],
-                'recent_admin_activities' => $this->fetchRecentAdminActivities(),
-            ],
-        ];
+                'top_ups_by_status' => $summary['top_ups_by_status'],
+                'summary' => [
+                    'total_orders' => $summary['total_orders'],
+                    'total_revenue' => $summary['total_revenue'],
+                    'successful_top_ups' => $summary['successful_top_ups'],
+                    'payments_needing_reconciliation' => $summary['payments_needing_reconciliation'],
+                    'top_ups_needing_reconciliation' => $summary['top_ups_needing_reconciliation'],
+                    'comparison' => $comparison,
+                ],
+                'charts' => [
+                    'revenue_over_time' => $revenueSeries,
+                    'transaction_trends' => $transactionSeries,
+                    'payment_comparison' => $summary['payments_by_status'],
+                    'top_up_trends' => $summary['top_ups_by_status'],
+                    'best_selling_games' => $bestSelling['games'],
+                    'best_selling_products' => $bestSelling['products'],
+                    'order_status_distribution' => $summary['orders_by_status'],
+                ],
+                'widgets' => [
+                    'recent_orders' => $this->fetchRecentOrders($startUtc, $endUtc),
+                    'payment_status_summary' => $summary['payments_by_status'],
+                    'top_up_status_summary' => $summary['top_ups_by_status'],
+                    'attention_items' => $this->fetchAttentionItems($startUtc, $endUtc),
+                    'best_selling_games' => $bestSelling['games'],
+                    'best_selling_products' => $bestSelling['products'],
+                    'recent_admin_activities' => $this->fetchRecentAdminActivities(),
+                ],
+            ];
+        });
     }
 
     /**
@@ -211,24 +236,25 @@ class AdminDashboardService
             })
             ->count();
 
-        $rawTopUpCounts = TopUpTransaction::query()
+        $reconCondition = DB::connection()->getDriverName() === 'pgsql'
+            ? "reconciliation_required IS TRUE OR status = 'reconciling'"
+            : "reconciliation_required = 1 OR status = 'reconciling'";
+
+        $rawTopUpStats = TopUpTransaction::query()
             ->whereBetween('created_at', [$startStr, $endStr])
-            ->selectRaw('status, COUNT(*) as aggregate')
+            ->selectRaw("status, COUNT(*) as aggregate, SUM(CASE WHEN {$reconCondition} THEN 1 ELSE 0 END) as recon_aggregate")
             ->groupBy('status')
-            ->pluck('aggregate', 'status');
+            ->get()
+            ->keyBy('status');
 
         $topUpsByStatus = [];
-        foreach (self::TOP_UP_STATUSES as $status) {
-            $topUpsByStatus[$status] = (int) ($rawTopUpCounts[$status] ?? 0);
-        }
+        $topUpsNeedingReconciliation = 0;
 
-        $topUpsNeedingReconciliation = TopUpTransaction::query()
-            ->whereBetween('created_at', [$startStr, $endStr])
-            ->where(function ($query): void {
-                $query->where('reconciliation_required', true)
-                    ->orWhere('status', 'reconciling');
-            })
-            ->count();
+        foreach (self::TOP_UP_STATUSES as $status) {
+            $row = $rawTopUpStats->get($status);
+            $topUpsByStatus[$status] = (int) ($row?->aggregate ?? 0);
+            $topUpsNeedingReconciliation += (int) ($row?->recon_aggregate ?? 0);
+        }
 
         return [
             'total_orders' => $totalOrders,

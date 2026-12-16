@@ -93,7 +93,8 @@ class AdminUserService
     }
 
     /**
-     * Attach correlated aggregate subqueries without Cartesian join multiplication.
+     * Attach grouped derived-table aggregates without correlated per-row subqueries
+     * or Cartesian join multiplication.
      *
      * @param  Builder<User>  $query
      */
@@ -101,25 +102,30 @@ class AdminUserService
     {
         $paidStatus = PaymentStatus::PAID->value;
 
-        $spendingSubquery = DB::table('payments')
+        $orderStatsSubquery = DB::table('orders')
+            ->select('orders.user_id')
+            ->selectRaw('COUNT(*) AS orders_count')
+            ->selectRaw("SUM(CASE WHEN orders.status = 'success' THEN 1 ELSE 0 END) AS completed_orders_count")
+            ->selectRaw(
+                'SUM(CASE WHEN EXISTS (SELECT 1 FROM payments WHERE payments.order_id = orders.id AND payments.status = ?) THEN 1 ELSE 0 END) AS paid_orders_count',
+                [$paidStatus]
+            )
+            ->groupBy('orders.user_id');
+
+        $paymentStatsSubquery = DB::table('payments')
             ->join('orders', 'orders.id', '=', 'payments.order_id')
-            ->whereColumn('orders.user_id', 'users.id')
             ->where('payments.status', $paidStatus)
-            ->selectRaw('COALESCE(SUM(payments.amount), 0)');
+            ->select('orders.user_id')
+            ->selectRaw('COALESCE(SUM(payments.amount), 0) AS total_spending')
+            ->groupBy('orders.user_id');
 
         $query->select('users.*')
-            ->withCount([
-                'orders',
-                'orders as paid_orders_count' => static function (Builder $orderQuery) use ($paidStatus): void {
-                    $orderQuery->whereHas('payments', static function (Builder $paymentQuery) use ($paidStatus): void {
-                        $paymentQuery->where('status', $paidStatus);
-                    });
-                },
-                'orders as completed_orders_count' => static function (Builder $orderQuery): void {
-                    $orderQuery->where('status', 'success');
-                },
-            ])
-            ->selectSub($spendingSubquery, 'total_spending');
+            ->selectRaw('COALESCE(order_stats.orders_count, 0) AS orders_count')
+            ->selectRaw('COALESCE(order_stats.paid_orders_count, 0) AS paid_orders_count')
+            ->selectRaw('COALESCE(order_stats.completed_orders_count, 0) AS completed_orders_count')
+            ->selectRaw('COALESCE(payment_stats.total_spending, 0) AS total_spending')
+            ->leftJoinSub($orderStatsSubquery, 'order_stats', 'order_stats.user_id', '=', 'users.id')
+            ->leftJoinSub($paymentStatsSubquery, 'payment_stats', 'payment_stats.user_id', '=', 'users.id');
     }
 
     /**
