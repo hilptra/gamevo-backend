@@ -51,13 +51,16 @@ Route::post('email/resend',[EmailVerificationController::class, 'resend'])
 
 
 Route::middleware('auth:sanctum')->group(function() {
-    Route::get('me', [ProfileController::class, 'show']);
+    Route::get('me', [ProfileController::class, 'show'])
+        ->middleware('throttle:profile');
 
     // Update Profile
-    Route::put('profile', [ProfileController::class, 'update']);
+    Route::put('profile', [ProfileController::class, 'update'])
+        ->middleware('throttle:profile');
     
     // Change Password
-    Route::put('profile/password', [ProfileController::class, 'changePassword']);
+    Route::put('profile/password', [ProfileController::class, 'changePassword'])
+        ->middleware('throttle:profile-password');
 
     // Order
     Route::post('games/{game}/validate-account', [OrderController::class, 'validateAccount'])
