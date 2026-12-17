@@ -81,6 +81,74 @@ class IakSandboxConfig
         ];
     }
 
+    /**
+     * Validate and return Sandbox-only callback configuration (disabled by default, strict IP allowlist).
+     *
+     * @return array{
+     *     username: string,
+     *     api_key: string,
+     *     allowed_ips: array<int, string>
+     * }
+     */
+    public function validatedCallbackConfig(): array
+    {
+        if (! $this->toBool(config('services.iak.callback.enabled', false))) {
+            throw new TopUpPreSubmissionException(
+                'Callback IAK Sandbox belum diaktifkan pada konfigurasi.'
+            );
+        }
+
+        if (
+            $this->toBool(config('services.iak.is_production', false))
+            || app()->environment('production')
+            || strtolower(trim((string) config('app.env', ''))) === 'production'
+        ) {
+            throw new TopUpPreSubmissionException(
+                'Mode callback IAK Production tidak diizinkan. Endpoint ini hanya mendukung IAK Sandbox.'
+            );
+        }
+
+        $username = trim((string) config('services.iak.username', ''));
+        $apiKey = trim((string) config('services.iak.api_key', ''));
+
+        if ($username === '' || $apiKey === '') {
+            throw new TopUpPreSubmissionException(
+                'Kredensial callback IAK Sandbox belum dikonfigurasi.'
+            );
+        }
+
+        $rawAllowedIps = config('services.iak.callback.allowed_ips', []);
+        if (! is_array($rawAllowedIps) || $rawAllowedIps === []) {
+            throw new TopUpPreSubmissionException(
+                'Allowlist IP callback IAK Sandbox wajib dikonfigurasi.'
+            );
+        }
+
+        $allowedIps = [];
+        foreach ($rawAllowedIps as $ip) {
+            if (! is_string($ip)) {
+                throw new TopUpPreSubmissionException(
+                    'Konfigurasi allowlist IP callback IAK Sandbox tidak valid.'
+                );
+            }
+
+            $trimmed = trim($ip);
+            if ($trimmed === '' || filter_var($trimmed, FILTER_VALIDATE_IP) === false) {
+                throw new TopUpPreSubmissionException(
+                    'Konfigurasi allowlist IP callback IAK Sandbox tidak valid.'
+                );
+            }
+
+            $allowedIps[] = $trimmed;
+        }
+
+        return [
+            'username' => $username,
+            'api_key' => $apiKey,
+            'allowed_ips' => array_values(array_unique($allowedIps)),
+        ];
+    }
+
     private function toBool(mixed $value): bool
     {
         if (is_bool($value)) {

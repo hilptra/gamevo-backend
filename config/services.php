@@ -55,6 +55,13 @@ return [
         'api_key' => env('IAK_API_KEY'),
         'connect_timeout' => (int) env('IAK_CONNECT_TIMEOUT', 10),
         'timeout' => (int) env('IAK_TIMEOUT', 30),
+        'callback' => [
+            'enabled' => filter_var(env('IAK_CALLBACK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+            'allowed_ips' => array_values(array_filter(array_map(
+                'trim',
+                explode(',', (string) env('IAK_CALLBACK_ALLOWED_IPS', '13.250.70.112'))
+            ))),
+        ],
     ],
 
 ];

@@ -14,6 +14,7 @@ use App\Http\Controllers\Api\Auth\LoginController;
 use App\Http\Controllers\Api\Auth\PasswordResetController;
 use App\Http\Controllers\Api\Auth\RegisterController;
 use App\Http\Controllers\Api\GameController;
+use App\Http\Controllers\Api\IakCallbackController;
 use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\PaymentController;
 use App\Http\Controllers\Api\PaymentWebhookController;
@@ -87,6 +88,8 @@ Route::get('products', [ProductController::class, 'index'])->middleware('throttl
 
 // Webhook
 Route::post('webhooks/payment', [PaymentWebhookController::class, 'handle'])
+    ->middleware('throttle:webhooks');
+Route::post('webhooks/topup/iak', [IakCallbackController::class, 'handle'])
     ->middleware('throttle:webhooks');
 
 // Admin Routes
