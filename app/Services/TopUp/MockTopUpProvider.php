@@ -6,7 +6,7 @@ use App\Exceptions\InvalidTopUpProviderException;
 use App\Models\Order;
 use Illuminate\Support\Facades\Log;
 
-class MockTopUpProvider implements ProvidesTopUpIdentity, TopUpProviderInterface
+class MockTopUpProvider implements ProvidesTopUpIdentity, SupportsTopUpStatusInquiry, TopUpProviderInterface
 {
     public const MODE_ALWAYS_SUCCESS = 'always_success';
 
@@ -63,6 +63,50 @@ class MockTopUpProvider implements ProvidesTopUpIdentity, TopUpProviderInterface
                 },
             ],
         ];
+    }
+
+    public function inquireStatus(
+        string $idempotencyKey,
+        ?string $providerReferenceId = null,
+        ?Order $order = null,
+    ): TopUpStatusInquiryResult {
+        $this->ensureNotProduction();
+
+        $mode = $this->resolveMode();
+        $resolvedKey = trim($idempotencyKey) !== ''
+            ? trim($idempotencyKey)
+            : ($order ? "TOPUP-{$order->order_number}" : '');
+
+        $status = match ($mode) {
+            self::MODE_ALWAYS_SUCCESS => TopUpStatusInquiryResult::STATUS_SUCCESS,
+            self::MODE_ALWAYS_FAILED => TopUpStatusInquiryResult::STATUS_FAILED,
+            self::MODE_ALWAYS_PENDING => TopUpStatusInquiryResult::STATUS_PENDING,
+            default => TopUpStatusInquiryResult::STATUS_UNKNOWN,
+        };
+
+        $definitive = in_array($status, [
+            TopUpStatusInquiryResult::STATUS_SUCCESS,
+            TopUpStatusInquiryResult::STATUS_FAILED,
+        ], true);
+
+        return new TopUpStatusInquiryResult(
+            status: $status,
+            providerReferenceId: $providerReferenceId,
+            definitive: $definitive,
+            responsePayload: [
+                'provider' => $this->providerName(),
+                'mode' => $mode,
+                'inquiry' => true,
+                'idempotency_key' => $resolvedKey,
+                'checked_at' => now()->toIso8601String(),
+            ],
+            reason: match ($status) {
+                TopUpStatusInquiryResult::STATUS_SUCCESS => 'Mock inquiry: transaksi selesai.',
+                TopUpStatusInquiryResult::STATUS_FAILED => 'Mock inquiry: transaksi gagal definitif.',
+                TopUpStatusInquiryResult::STATUS_PENDING => 'Mock inquiry: transaksi masih diproses.',
+                default => 'Mock inquiry: status transaksi tidak diketahui.',
+            },
+        );
     }
 
     public function resolveMode(): string

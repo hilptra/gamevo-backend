@@ -4,6 +4,8 @@ namespace App\Jobs;
 
 use App\Enums\PaymentStatus;
 use App\Exceptions\InvalidTopUpProviderException;
+use App\Exceptions\TopUp\TopUpPreSubmissionException;
+use App\Exceptions\TopUp\TopUpProviderRejectedException;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\TopUpTransaction;
@@ -167,6 +169,26 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
             $result = $provider->process($lockedOrder, $idempotencyKey);
         } catch (InvalidTopUpProviderException $e) {
             throw $e;
+        } catch (TopUpPreSubmissionException $e) {
+            $this->finalizeDefinitiveFailure(
+                orderId: $lockedOrder->id,
+                transactionId: $transactionId,
+                failureType: 'pre_submission',
+                exception: $e,
+                clearSubmittedAt: true,
+            );
+
+            return;
+        } catch (TopUpProviderRejectedException $e) {
+            $this->finalizeDefinitiveFailure(
+                orderId: $lockedOrder->id,
+                transactionId: $transactionId,
+                failureType: 'provider_rejected',
+                exception: $e,
+                clearSubmittedAt: false,
+            );
+
+            return;
         } catch (Throwable $e) {
             $refundedDuringCall = DB::transaction(function () use ($lockedOrder, $transactionId, $e): bool {
                 Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
@@ -274,6 +296,65 @@ class ProcessTopUp implements ShouldBeUnique, ShouldQueue
             'order_id' => $this->order->id ?? null,
             'order_number' => $this->order->order_number ?? null,
             'exception_class' => $exception::class,
+        ]);
+    }
+
+    private function finalizeDefinitiveFailure(
+        int $orderId,
+        int $transactionId,
+        string $failureType,
+        TopUpPreSubmissionException|TopUpProviderRejectedException $exception,
+        bool $clearSubmittedAt,
+    ): void {
+        $isRefunded = DB::transaction(function () use (
+            $orderId,
+            $transactionId,
+            $failureType,
+            $exception,
+            $clearSubmittedAt
+        ): bool {
+            $order = Order::whereKey($orderId)->lockForUpdate()->first();
+            $payments = Payment::where('order_id', $orderId)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
+
+            $refunded = $payments->contains(fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED);
+
+            if ($transaction) {
+                $attributes = [
+                    'status' => 'failed',
+                    'reconciliation_required' => $refunded,
+                    'response_payload' => [
+                        'failure_type' => $failureType,
+                        'definitive_rejection' => true,
+                        'provider_code' => $exception->providerCode,
+                        'error' => $exception->getMessage(),
+                        'occurred_at' => now()->toIso8601String(),
+                    ],
+                ];
+
+                if ($clearSubmittedAt) {
+                    $attributes['submitted_at'] = null;
+                }
+
+                $transaction->update($attributes);
+            }
+
+            if ($order) {
+                $order->update(['status' => 'failed']);
+            }
+
+            return $refunded;
+        });
+
+        Log::warning('Top-up provider definitive failure recorded', [
+            'order_id' => $orderId,
+            'transaction_id' => $transactionId,
+            'failure_type' => $failureType,
+            'provider_code' => $exception->providerCode,
+            'payment_refunded' => $isRefunded,
         ]);
     }
 }

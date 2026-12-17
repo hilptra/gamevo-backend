@@ -4,6 +4,8 @@ namespace App\Services\TopUp;
 
 use App\Enums\PaymentStatus;
 use App\Exceptions\InvalidTopUpProviderException;
+use App\Exceptions\TopUp\TopUpPreSubmissionException;
+use App\Exceptions\TopUp\TopUpProviderRejectedException;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\TopUpTransaction;
@@ -155,6 +157,28 @@ class TopUpRecoveryService
             $result = $provider->process($lockedOrder, $idempotencyKey);
         } catch (InvalidTopUpProviderException $e) {
             throw $e;
+        } catch (TopUpPreSubmissionException $e) {
+            return $this->finalizeDefinitiveExceptionFailure(
+                lockedOrder: $lockedOrder,
+                transactionId: $transactionId,
+                paymentStatus: $paymentStatus,
+                previousOrderStatus: $previousOrderStatus,
+                previousTopUpStatus: $previousTopUpStatus,
+                failureType: 'pre_submission',
+                exception: $e,
+                clearSubmittedAt: true,
+            );
+        } catch (TopUpProviderRejectedException $e) {
+            return $this->finalizeDefinitiveExceptionFailure(
+                lockedOrder: $lockedOrder,
+                transactionId: $transactionId,
+                paymentStatus: $paymentStatus,
+                previousOrderStatus: $previousOrderStatus,
+                previousTopUpStatus: $previousTopUpStatus,
+                failureType: 'provider_rejected',
+                exception: $e,
+                clearSubmittedAt: false,
+            );
         } catch (Throwable $e) {
             $updated = DB::transaction(function () use ($lockedOrder, $transactionId, $e): array {
                 /** @var Order|null $order */
@@ -529,6 +553,13 @@ class TopUpRecoveryService
 
         if (
             is_array($transaction->response_payload)
+            && ($transaction->response_payload['definitive_rejection'] ?? false) === true
+        ) {
+            return true;
+        }
+
+        if (
+            is_array($transaction->response_payload)
             && array_key_exists('error', $transaction->response_payload)
             && ! $hasReference
         ) {
@@ -669,5 +700,497 @@ class TopUpRecoveryService
             'reconciliation_required' => $transaction?->reconciliation_required,
             'reason' => $reason,
         ];
+    }
+
+    /**
+     * Safely inquire provider transaction status for an ambiguous/reconciling transaction without resubmitting.
+     *
+     * @return array<string, mixed>
+     */
+    public function inquireAndReconcile(string $orderNumber): array
+    {
+        $normalizedOrderNumber = trim($orderNumber);
+
+        if ($normalizedOrderNumber === '') {
+            return $this->buildResult(
+                outcome: 'invalid_order_number',
+                accepted: false,
+                reason: 'Order number tidak boleh kosong.'
+            );
+        }
+
+        try {
+            $provider = app(TopUpProviderInterface::class);
+        } catch (InvalidTopUpProviderException $e) {
+            return $this->buildResult(
+                outcome: 'provider_configuration_error',
+                accepted: false,
+                orderNumber: $normalizedOrderNumber,
+                reason: $e->getMessage()
+            );
+        }
+
+        if (! $provider instanceof SupportsTopUpStatusInquiry) {
+            return $this->buildResult(
+                outcome: 'inquiry_not_supported',
+                accepted: false,
+                orderNumber: $normalizedOrderNumber,
+                reason: 'Provider top-up aktif belum mendukung kontrak status inquiry.'
+            );
+        }
+
+        $target = DB::transaction(function () use ($normalizedOrderNumber): array {
+            /** @var Order|null $lockedOrder */
+            $lockedOrder = Order::where('order_number', $normalizedOrderNumber)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $lockedOrder) {
+                return [
+                    'eligible' => false,
+                    'result' => $this->buildResult(
+                        outcome: 'order_not_found',
+                        accepted: false,
+                        orderNumber: $normalizedOrderNumber,
+                        reason: 'Order tidak ditemukan di database lokal.'
+                    ),
+                ];
+            }
+
+            $payments = Payment::where('order_id', $lockedOrder->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+
+            /** @var TopUpTransaction|null $transaction */
+            $transaction = TopUpTransaction::where('order_id', $lockedOrder->id)
+                ->lockForUpdate()
+                ->first();
+
+            $hasPaidOrRefunded = $payments->contains(
+                fn (Payment $payment): bool => in_array($payment->status, [PaymentStatus::PAID, PaymentStatus::REFUNDED], true)
+            );
+            $currentPaymentStatus = $this->resolveCurrentPaymentStatus($payments, 'none');
+
+            if (! $hasPaidOrRefunded) {
+                return [
+                    'eligible' => false,
+                    'result' => $this->buildResult(
+                        outcome: 'payment_not_paid',
+                        accepted: false,
+                        order: $lockedOrder,
+                        transaction: $transaction,
+                        paymentStatus: $currentPaymentStatus,
+                        reason: 'Payment belum berstatus paid; status inquiry top-up ditolak.'
+                    ),
+                ];
+            }
+
+            $ineligible = $this->checkInquiryEligibilityUnderLock($lockedOrder, $transaction, $currentPaymentStatus);
+            if ($ineligible !== null) {
+                return [
+                    'eligible' => false,
+                    'result' => $ineligible,
+                ];
+            }
+
+            return [
+                'eligible' => true,
+                'order' => $lockedOrder,
+                'transaction_id' => $transaction->id,
+                'idempotency_key' => $this->resolveIdempotencyKey($lockedOrder, $transaction),
+                'provider_reference_id' => $transaction->provider_reference_id,
+                'payment_status' => $currentPaymentStatus,
+                'previous_order_status' => $lockedOrder->status,
+                'previous_top_up_status' => $transaction->status,
+            ];
+        });
+
+        if (! $target['eligible']) {
+            return $target['result'];
+        }
+
+        /** @var Order $lockedOrder */
+        $lockedOrder = $target['order'];
+        $transactionId = (int) $target['transaction_id'];
+        $idempotencyKey = (string) $target['idempotency_key'];
+        $providerReferenceId = $target['provider_reference_id'];
+        $paymentStatus = (string) $target['payment_status'];
+        $previousOrderStatus = (string) $target['previous_order_status'];
+        $previousTopUpStatus = $target['previous_top_up_status'];
+
+        try {
+            // Execute provider status inquiry strictly outside any database transaction.
+            $inquiryResult = $provider->inquireStatus($idempotencyKey, $providerReferenceId, $lockedOrder);
+        } catch (InvalidTopUpProviderException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            Log::warning('Top-up status inquiry failed transiently; preserving reconciling state', [
+                'order_id' => $lockedOrder->id,
+                'order_number' => $lockedOrder->order_number,
+                'transaction_id' => $transactionId,
+                'exception_class' => $e::class,
+                'error' => $e->getMessage(),
+            ]);
+
+            $snapshot = DB::transaction(function () use ($lockedOrder, $transactionId, $paymentStatus): array {
+                $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+                $payments = Payment::where('order_id', $lockedOrder->id)->orderBy('id')->lockForUpdate()->get();
+                $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
+                $currentPaymentStatus = $this->resolveCurrentPaymentStatus($payments, $paymentStatus);
+
+                if ($order && $transaction) {
+                    $ineligible = $this->checkInquiryEligibilityUnderLock($order, $transaction, $currentPaymentStatus);
+                    if ($ineligible !== null) {
+                        return [
+                            'early_result' => $ineligible,
+                        ];
+                    }
+
+                    $transaction->update([
+                        'status' => 'reconciling',
+                        'reconciliation_required' => true,
+                    ]);
+                }
+
+                return [
+                    'early_result' => null,
+                    'order' => $order?->fresh(),
+                    'transaction' => $transaction?->fresh(),
+                    'payment_status' => $currentPaymentStatus,
+                ];
+            });
+
+            if ($snapshot['early_result'] !== null) {
+                return $snapshot['early_result'];
+            }
+
+            return $this->buildResult(
+                outcome: 'inquiry_failed',
+                accepted: false,
+                order: $snapshot['order'],
+                transaction: $snapshot['transaction'],
+                paymentStatus: $snapshot['payment_status'],
+                previousOrderStatus: $previousOrderStatus,
+                previousTopUpStatus: $previousTopUpStatus,
+                reason: 'Status inquiry gagal sementara atau timeout; status transaksi tetap reconciling dan tidak diubah menjadi failed.'
+            );
+        }
+
+        return DB::transaction(function () use (
+            $lockedOrder,
+            $transactionId,
+            $inquiryResult,
+            $paymentStatus,
+            $previousOrderStatus,
+            $previousTopUpStatus
+        ): array {
+            /** @var Order|null $order */
+            $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+            $payments = Payment::where('order_id', $lockedOrder->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            /** @var TopUpTransaction|null $transaction */
+            $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
+
+            if (! $order || ! $transaction) {
+                return $this->buildResult(
+                    outcome: 'order_not_found',
+                    accepted: false,
+                    orderNumber: $lockedOrder->order_number,
+                    reason: 'Order atau transaksi top-up tidak ditemukan saat finalisasi inquiry.'
+                );
+            }
+
+            $finalPaymentStatus = $this->resolveCurrentPaymentStatus($payments, $paymentStatus);
+
+            $ineligible = $this->checkInquiryEligibilityUnderLock($order, $transaction, $finalPaymentStatus);
+            if ($ineligible !== null) {
+                return $ineligible;
+            }
+
+            $localRef = filled($transaction->provider_reference_id)
+                ? trim((string) $transaction->provider_reference_id)
+                : null;
+            $inquiryRef = filled($inquiryResult->providerReferenceId)
+                ? trim((string) $inquiryResult->providerReferenceId)
+                : null;
+
+            if ($localRef !== null && $inquiryRef !== null && $localRef !== $inquiryRef) {
+                Log::warning('Top-up inquiry provider_reference_id mismatch; preserving reconciling state', [
+                    'order_id' => $order->id,
+                    'order_number' => $order->order_number,
+                    'transaction_id' => $transaction->id,
+                    'local_provider_reference_id' => $localRef,
+                    'inquiry_provider_reference_id' => $inquiryRef,
+                ]);
+
+                $transaction->update([
+                    'status' => 'reconciling',
+                    'reconciliation_required' => true,
+                ]);
+
+                return $this->buildResult(
+                    outcome: 'reference_mismatch',
+                    accepted: false,
+                    order: $order->fresh(),
+                    transaction: $transaction->fresh(),
+                    paymentStatus: $finalPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    previousTopUpStatus: $previousTopUpStatus,
+                    reason: 'Referensi transaksi dari inquiry provider tidak cocok dengan referensi lokal; status dipertahankan reconciling.'
+                );
+            }
+
+            if ($localRef !== null && $inquiryRef === null && ($inquiryResult->isSuccess() || $inquiryResult->isDefinitiveFailure())) {
+                Log::warning('Top-up inquiry omitted expected provider_reference_id; preserving reconciling state', [
+                    'order_id' => $order->id,
+                    'order_number' => $order->order_number,
+                    'transaction_id' => $transaction->id,
+                    'local_provider_reference_id' => $localRef,
+                    'inquiry_status' => $inquiryResult->status,
+                ]);
+
+                $transaction->update([
+                    'status' => 'reconciling',
+                    'reconciliation_required' => true,
+                ]);
+
+                return $this->buildResult(
+                    outcome: 'missing_provider_reference',
+                    accepted: false,
+                    order: $order->fresh(),
+                    transaction: $transaction->fresh(),
+                    paymentStatus: $finalPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    previousTopUpStatus: $previousTopUpStatus,
+                    reason: 'Hasil inquiry tidak menyertakan provider_reference_id yang sesuai dengan referensi lokal; status dipertahankan reconciling.'
+                );
+            }
+
+            $refundedPayment = $payments->first(
+                fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED
+            );
+            $isRefunded = $refundedPayment !== null;
+
+            if ($inquiryResult->isSuccess()) {
+                $transaction->update([
+                    'status' => 'success',
+                    'reconciliation_required' => $isRefunded,
+                    'provider_reference_id' => $inquiryResult->providerReferenceId ?? $transaction->provider_reference_id,
+                    'response_payload' => $inquiryResult->responsePayload ?? $transaction->response_payload,
+                ]);
+                $order->update(['status' => 'success']);
+
+                if ($refundedPayment) {
+                    $this->logRefundDuringFinalization(
+                        order: $order,
+                        refundedPayment: $refundedPayment,
+                        transaction: $transaction,
+                        message: 'Top-up inquiry confirmed success after payment transitioned to REFUNDED; manual review required',
+                    );
+                }
+
+                return $this->buildResult(
+                    outcome: 'reconciled_success',
+                    accepted: true,
+                    order: $order->fresh(),
+                    transaction: $transaction->fresh(),
+                    paymentStatus: $finalPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    previousTopUpStatus: $previousTopUpStatus,
+                    reason: $inquiryResult->reason ?? 'Status inquiry mengonfirmasi top-up berhasil.'
+                );
+            }
+
+            if ($inquiryResult->isDefinitiveFailure()) {
+                $transaction->update([
+                    'status' => 'failed',
+                    'reconciliation_required' => $isRefunded,
+                    'provider_reference_id' => $inquiryResult->providerReferenceId ?? $transaction->provider_reference_id,
+                    'response_payload' => array_merge($inquiryResult->responsePayload ?? [], [
+                        'definitive_rejection' => true,
+                    ]),
+                ]);
+                $order->update(['status' => 'failed']);
+
+                if ($refundedPayment) {
+                    $this->logRefundDuringFinalization(
+                        order: $order,
+                        refundedPayment: $refundedPayment,
+                        transaction: $transaction,
+                        message: 'Top-up inquiry confirmed definitive failure after payment transitioned to REFUNDED; manual review required',
+                    );
+                }
+
+                return $this->buildResult(
+                    outcome: 'reconciled_failed',
+                    accepted: true,
+                    order: $order->fresh(),
+                    transaction: $transaction->fresh(),
+                    paymentStatus: $finalPaymentStatus,
+                    previousOrderStatus: $previousOrderStatus,
+                    previousTopUpStatus: $previousTopUpStatus,
+                    reason: $inquiryResult->reason ?? 'Status inquiry mengonfirmasi kegagalan definitif dari provider.'
+                );
+            }
+
+            $transaction->update([
+                'status' => 'reconciling',
+                'reconciliation_required' => true,
+                'provider_reference_id' => $inquiryResult->providerReferenceId ?? $transaction->provider_reference_id,
+                'response_payload' => $inquiryResult->responsePayload ?? $transaction->response_payload,
+            ]);
+
+            $outcome = $inquiryResult->isPending() ? 'inquiry_pending' : 'inquiry_unknown';
+
+            return $this->buildResult(
+                outcome: $outcome,
+                accepted: false,
+                order: $order->fresh(),
+                transaction: $transaction->fresh(),
+                paymentStatus: $finalPaymentStatus,
+                previousOrderStatus: $previousOrderStatus,
+                previousTopUpStatus: $previousTopUpStatus,
+                reason: $inquiryResult->reason ?? ($inquiryResult->isPending()
+                    ? 'Transaksi masih pending di provider; tetap memerlukan rekonsiliasi.'
+                    : 'Status transaksi tidak diketahui atau belum definitif; tetap memerlukan review manual.')
+            );
+        });
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function finalizeDefinitiveExceptionFailure(
+        Order $lockedOrder,
+        int $transactionId,
+        string $paymentStatus,
+        string $previousOrderStatus,
+        ?string $previousTopUpStatus,
+        string $failureType,
+        TopUpPreSubmissionException|TopUpProviderRejectedException $exception,
+        bool $clearSubmittedAt,
+    ): array {
+        $updated = DB::transaction(function () use (
+            $lockedOrder,
+            $transactionId,
+            $failureType,
+            $exception,
+            $clearSubmittedAt
+        ): array {
+            $order = Order::whereKey($lockedOrder->id)->lockForUpdate()->first();
+            $payments = Payment::where('order_id', $lockedOrder->id)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $transaction = TopUpTransaction::whereKey($transactionId)->lockForUpdate()->first();
+
+            $refundedPayment = $payments->first(
+                fn (Payment $payment): bool => $payment->status === PaymentStatus::REFUNDED
+            );
+            $isRefunded = $refundedPayment !== null;
+
+            if ($transaction) {
+                $attributes = [
+                    'status' => 'failed',
+                    'reconciliation_required' => $isRefunded,
+                    'response_payload' => [
+                        'failure_type' => $failureType,
+                        'definitive_rejection' => true,
+                        'provider_code' => $exception->providerCode,
+                        'error' => $exception->getMessage(),
+                        'occurred_at' => now()->toIso8601String(),
+                    ],
+                ];
+
+                if ($clearSubmittedAt) {
+                    $attributes['submitted_at'] = null;
+                }
+
+                $transaction->update($attributes);
+            }
+
+            if ($order) {
+                $order->update(['status' => 'failed']);
+            }
+
+            return [
+                'order' => $order?->fresh(),
+                'transaction' => $transaction?->fresh(),
+                'payments' => $payments,
+            ];
+        });
+
+        return $this->buildResult(
+            outcome: 'provider_failed',
+            accepted: true,
+            order: $updated['order'],
+            transaction: $updated['transaction'],
+            paymentStatus: $this->resolveCurrentPaymentStatus($updated['payments'], $paymentStatus),
+            previousOrderStatus: $previousOrderStatus,
+            previousTopUpStatus: $previousTopUpStatus,
+            reason: $exception->getMessage()
+        );
+    }
+
+    /**
+     * Validate under DB lock whether a transaction is still eligible for status inquiry finalization.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function checkInquiryEligibilityUnderLock(
+        Order $order,
+        ?TopUpTransaction $transaction,
+        string $currentPaymentStatus,
+    ): ?array {
+        if (! $transaction) {
+            return $this->buildResult(
+                outcome: 'transaction_not_found',
+                accepted: false,
+                order: $order,
+                paymentStatus: $currentPaymentStatus,
+                reason: 'Transaksi top-up tidak ditemukan untuk order ini.'
+            );
+        }
+
+        if ($transaction->status === 'success') {
+            return $this->buildResult(
+                outcome: 'already_succeeded',
+                accepted: false,
+                order: $order,
+                transaction: $transaction,
+                paymentStatus: $currentPaymentStatus,
+                reason: 'Transaksi top-up sudah berstatus success.'
+            );
+        }
+
+        if ($transaction->status === 'failed' && ! $this->requiresReconciliation($transaction)) {
+            return $this->buildResult(
+                outcome: 'inquiry_not_required',
+                accepted: false,
+                order: $order,
+                transaction: $transaction,
+                paymentStatus: $currentPaymentStatus,
+                reason: 'Transaksi top-up sudah berstatus failed dan tidak memerlukan status inquiry.'
+            );
+        }
+
+        $canInquire = in_array($transaction->status, ['in_flight', 'reconciling'], true)
+            || $this->requiresReconciliation($transaction);
+
+        if (! $canInquire) {
+            return $this->buildResult(
+                outcome: 'inquiry_not_required',
+                accepted: false,
+                order: $order,
+                transaction: $transaction,
+                paymentStatus: $currentPaymentStatus,
+                reason: "Status transaksi [{$transaction->status}] tidak memerlukan status inquiry."
+            );
+        }
+
+        return null;
     }
 }
