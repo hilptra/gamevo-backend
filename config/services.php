@@ -47,4 +47,14 @@ return [
         'mock_mode' => env('TOPUP_MOCK_MODE', 'always_success'),
     ],
 
+    'iak' => [
+        'enabled' => filter_var(env('IAK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'is_production' => filter_var(env('IAK_IS_PRODUCTION', false), FILTER_VALIDATE_BOOLEAN),
+        'base_url' => env('IAK_BASE_URL', 'https://prepaid.iak.dev'),
+        'username' => env('IAK_USERNAME'),
+        'api_key' => env('IAK_API_KEY'),
+        'connect_timeout' => (int) env('IAK_CONNECT_TIMEOUT', 10),
+        'timeout' => (int) env('IAK_TIMEOUT', 30),
+    ],
+
 ];
