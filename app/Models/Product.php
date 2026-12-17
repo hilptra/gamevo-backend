@@ -39,4 +39,9 @@ class Product extends Model
     {
         return $this->hasMany(Order::class);
     }
+
+    public function providerMappings(): HasMany
+    {
+        return $this->hasMany(ProductProviderMapping::class);
+    }
 }

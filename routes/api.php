@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\Admin\AdminGameController;
 use App\Http\Controllers\Api\Admin\AdminOrderController;
 use App\Http\Controllers\Api\Admin\AdminPaymentController;
 use App\Http\Controllers\Api\Admin\AdminProductController;
+use App\Http\Controllers\Api\Admin\AdminProviderMappingController;
 use App\Http\Controllers\Api\Admin\AdminTopUpController;
 use App\Http\Controllers\Api\Admin\AdminUserController;
 use App\Http\Controllers\Api\Admin\DashboardController as AdminDashboardController;
@@ -107,6 +108,12 @@ Route::prefix('admin')
         Route::match(['put', 'patch'], 'products/{product}', [AdminProductController::class, 'update'])->whereNumber('product');
         Route::patch('products/{product}/status', [AdminProductController::class, 'updateStatus'])->whereNumber('product');
         Route::delete('products/{product}', [AdminProductController::class, 'destroy'])->whereNumber('product');
+
+        Route::get('provider-mappings', [AdminProviderMappingController::class, 'index']);
+        Route::post('provider-mappings', [AdminProviderMappingController::class, 'store']);
+        Route::get('provider-mappings/{productProviderMapping}', [AdminProviderMappingController::class, 'show'])->whereNumber('productProviderMapping');
+        Route::match(['put', 'patch'], 'provider-mappings/{productProviderMapping}', [AdminProviderMappingController::class, 'update'])->whereNumber('productProviderMapping');
+        Route::patch('provider-mappings/{productProviderMapping}/status', [AdminProviderMappingController::class, 'updateStatus'])->whereNumber('productProviderMapping');
 
         Route::get('orders', [AdminOrderController::class, 'index']);
         Route::get('orders/{order}', [AdminOrderController::class, 'show'])->whereNumber('order');
