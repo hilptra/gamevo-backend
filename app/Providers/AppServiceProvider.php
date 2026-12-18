@@ -5,9 +5,11 @@ namespace App\Providers;
 use App\Services\TopUp\TopUpProviderInterface;
 use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Auth\Notifications\ResetPassword;
+use Illuminate\Auth\Notifications\VerifyEmail;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -31,6 +33,36 @@ class AppServiceProvider extends ServiceProvider
     {
         ResetPassword::createUrlUsing(function ($user, string $token) {
             return config('app.frontend_url').'/reset-password?token='.$token.'&email='.urlencode($user->email);
+        });
+
+        VerifyEmail::createUrlUsing(function (object $notifiable): string {
+            $expireMinutes = max(1, (int) config('auth.verification.expire', 60));
+            $id = (string) $notifiable->getKey();
+            $hash = sha1($notifiable->getEmailForVerification());
+
+            $backendSignedUrl = URL::temporarySignedRoute(
+                'verification.verify',
+                now()->addMinutes($expireMinutes),
+                [
+                    'id' => $id,
+                    'hash' => $hash,
+                ]
+            );
+
+            $queryParams = [];
+            $queryString = parse_url($backendSignedUrl, PHP_URL_QUERY);
+            if (is_string($queryString)) {
+                parse_str($queryString, $queryParams);
+            }
+
+            $frontendBase = rtrim((string) config('app.frontend_url', 'http://localhost:3000'), '/');
+
+            return $frontendBase.'/verify-email?'.http_build_query([
+                'id' => $id,
+                'hash' => $hash,
+                'expires' => isset($queryParams['expires']) ? (string) $queryParams['expires'] : '',
+                'signature' => isset($queryParams['signature']) ? (string) $queryParams['signature'] : '',
+            ], '', '&', PHP_QUERY_RFC3986);
         });
 
         $this->configureRateLimiting();
@@ -72,6 +104,10 @@ class AppServiceProvider extends ServiceProvider
 
         RateLimiter::for('profile-password', function (Request $request) {
             return Limit::perMinute(6)->by($request->user()?->id ?: $request->ip());
+        });
+
+        RateLimiter::for('email-verification', function (Request $request) {
+            return Limit::perMinute(3)->by((string) ($request->user()?->id ?: $request->ip()));
         });
     }
 }

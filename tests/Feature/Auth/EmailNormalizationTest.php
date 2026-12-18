@@ -1,8 +1,8 @@
 <?php
 
 use App\Models\User;
+use App\Notifications\VerifyEmailQueuedNotification;
 use Illuminate\Auth\Notifications\ResetPassword;
-use Illuminate\Auth\Notifications\VerifyEmail;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -299,7 +299,7 @@ it('alur email verification tetap berfungsi dengan email canonical hasil normali
         ->postJson('/api/email/resend')
         ->assertStatus(200);
 
-    Notification::assertSentTo($user, VerifyEmail::class);
+    Notification::assertSentTo($user, VerifyEmailQueuedNotification::class);
 
     $invalidSignedUrl = URL::temporarySignedRoute(
         'verification.verify',

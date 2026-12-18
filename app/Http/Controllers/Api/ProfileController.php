@@ -12,8 +12,10 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\PersonalAccessToken;
+use Throwable;
 
 class ProfileController extends Controller
 {
@@ -50,9 +52,22 @@ class ProfileController extends Controller
             ]);
         }
 
+        $freshUser = $user->fresh();
+
+        if ($emailChanged && $freshUser && ! $freshUser->hasVerifiedEmail()) {
+            try {
+                $freshUser->sendEmailVerificationNotification();
+            } catch (Throwable $exception) {
+                Log::warning('Failed to enqueue email verification notification after profile email change.', [
+                    'user_id' => $freshUser->id,
+                    'exception_class' => $exception::class,
+                ]);
+            }
+        }
+
         return response()->json([
             'data' => [
-                'user' => new UserResource($user->fresh()),
+                'user' => new UserResource($freshUser),
             ],
             'message' => 'Profil berhasil diperbarui',
         ]);

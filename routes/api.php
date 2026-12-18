@@ -43,12 +43,13 @@ Route::prefix('auth')->group(function() {
 });
 
 // Verification Routes
-Route::get('email/verify/{id}/{hash}',[EmailVerificationController::class, 'verify'])
-    ->middleware(['signed','throttle:6,1'])
+Route::get('email/verify/{id}/{hash}', [EmailVerificationController::class, 'verify'])
+    ->whereNumber('id')
+    ->middleware(['signed', 'throttle:6,1'])
     ->name('verification.verify');
 
-Route::post('email/resend',[EmailVerificationController::class, 'resend'])
-    ->middleware(['auth:sanctum','throttle:6,1'])
+Route::post('email/resend', [EmailVerificationController::class, 'resend'])
+    ->middleware(['auth:sanctum', 'throttle:email-verification'])
     ->name('verification.resend');
 
 

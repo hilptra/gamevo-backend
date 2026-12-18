@@ -6,9 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Resources\UserResource;
 use App\Models\User;
+use Illuminate\Auth\Events\Registered;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use Throwable;
 
 class RegisterController extends Controller
 {
@@ -26,6 +29,15 @@ class RegisterController extends Controller
         }
 
         $user->refresh();
+
+        try {
+            event(new Registered($user));
+        } catch (Throwable $exception) {
+            Log::warning('Failed to enqueue email verification notification after registration.', [
+                'user_id' => $user->id,
+                'exception_class' => $exception::class,
+            ]);
+        }
 
         $token = $user->createToken('auth_token')->plainTextToken;
 
