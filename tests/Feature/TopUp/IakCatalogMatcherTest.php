@@ -2,8 +2,11 @@
 
 use App\Enums\IakCatalogMatchStatus;
 use App\Models\Game;
+use App\Models\Order;
+use App\Models\Payment;
 use App\Models\Product;
 use App\Models\ProductProviderMapping;
+use App\Models\TopUpTransaction;
 use App\Services\TopUp\Iak\IakCatalogMatcher;
 use App\Services\TopUp\Iak\IakPriceListItem;
 use App\Services\TopUp\Iak\IakPriceListResult;
@@ -473,6 +476,177 @@ it('enforces bounded file size, JSON depth, absolute/directory/empty/UTF-8/symli
             $dir.'/determinism.json',
         ]);
         File::deleteDirectory($subDir);
+    }
+
+    Http::assertNothingSent();
+});
+
+it('keeps duplicate SKU collisions through export -> snapshot -> matcher round-trip (AMBIGUOUS, never VERIFIED)', function () {
+    config([
+        'services.iak.enabled' => true,
+        'services.iak.is_production' => false,
+        'services.iak.base_url' => 'https://prepaid.iak.dev',
+        'services.iak.username' => 'rt-user',
+        'services.iak.api_key' => 'rt-secret-key',
+    ]);
+
+    $ml = makeMatchProduct('mobile-legends', 'Mobile Legends', '86 Diamonds', true);
+    $initial = [
+        Product::count(), Game::count(), ProductProviderMapping::count(),
+        Order::count(), Payment::count(), TopUpTransaction::count(),
+    ];
+
+    Http::fake([
+        'https://prepaid.iak.dev/api/pricelist' => Http::response([
+            'rc' => '00',
+            'data' => ['pricelist' => [
+                ['product_code' => 'ml86', 'product_description' => 'Mobile Legends', 'product_nominal' => '86 Diamonds', 'product_details' => 'Mobile Legends 86 Diamonds', 'product_price' => 17000, 'product_type' => 'game', 'status' => 'active'],
+                // Duplicate persis -> dibuang normalizer, hanya tercatat di invalid_items
+                ['product_code' => 'ml86', 'product_description' => 'Mobile Legends', 'product_nominal' => '172 Diamonds', 'product_details' => 'Mobile Legends 172 Diamonds', 'product_price' => 33000, 'product_type' => 'game', 'status' => 'active'],
+            ]],
+        ], 200),
+    ]);
+
+    $file = null;
+    $dir = storage_path('app/iak-catalogs');
+
+    try {
+        $exit = Artisan::call('iak:price-list', ['--status' => 'active', '--export' => true]);
+        $out = Artisan::output();
+        expect($exit)->toBe(0);
+        preg_match('/Snapshot exported:\s*(iak-sandbox-[^\r\n]+\.json)/', $out, $m);
+        $file = $m[1] ?? null;
+        expect($file)->not->toBeNull();
+
+        $snapshot = json_decode((string) file_get_contents($dir.'/'.$file), true);
+        expect($snapshot['invalid_items'])->toHaveCount(1)
+            ->and($snapshot['data']['pricelist'])->toHaveCount(1);
+
+        Artisan::call('iak:catalog-match', ['--dry-run' => true, '--catalog' => $file, '--json' => true]);
+        $report = json_decode(Artisan::output(), true);
+        $candidate = collect($report['candidates'])->firstWhere('internal_product_id', $ml->id);
+
+        expect($report['status_code'])->toBe('CATALOG_AVAILABLE')
+            ->and($report['summary']['VERIFIED_MATCH'])->toBe(0)
+            ->and($report['summary']['AMBIGUOUS'])->toBe(1)
+            ->and($report['summary']['invalid_catalog_entries'])->toBe(1)
+            ->and($report['summary']['sku_collisions'])->toBe(1)
+            ->and($candidate['match_status'])->toBe('AMBIGUOUS')
+            ->and($candidate['unresolved_issues'])->toContain('sku_code_collision')
+            // entri invalid (nominal 172) tidak pernah menjadi kandidat SKU
+            ->and($candidate['iak_nominal'])->toBe('86 Diamonds');
+    } finally {
+        if ($file !== null) {
+            File::delete($dir.'/'.$file);
+        }
+    }
+
+    expect([
+        Product::count(), Game::count(), ProductProviderMapping::count(),
+        Order::count(), Payment::count(), TopUpTransaction::count(),
+    ])->toBe($initial);
+    Http::assertSentCount(1);
+});
+
+it('validates invalid_items strictly, keeps valid items valid, and fails closed on malformed snapshot structure', function () {
+    Http::fake();
+    makeMatchProduct('mobile-legends', 'Mobile Legends', '86 Diamonds', true);
+
+    $dir = storage_path('app/iak-catalogs');
+    File::ensureDirectoryExists($dir);
+    $validItem = ['product_code' => 'ml86', 'product_description' => 'Mobile Legends', 'product_nominal' => '86 Diamonds', 'product_details' => 'Mobile Legends 86 Diamonds', 'product_price' => '17000.00', 'product_type' => 'game', 'status' => 'active'];
+    $files = [];
+
+    $write = function (string $name, array $payload) use ($dir, &$files): string {
+        File::put($dir.'/'.$name, (string) json_encode($payload));
+        $files[] = $dir.'/'.$name;
+
+        return $name;
+    };
+
+    try {
+        $malformed = [
+            'not-array' => 'oops',
+            'entry-not-array' => ['oops'],
+            'negative-index' => [['index' => -1, 'product_code' => 'a', 'reason' => 'x']],
+            'string-index' => [['index' => '1', 'product_code' => 'a', 'reason' => 'x']],
+            'long-code' => [['index' => 1, 'product_code' => str_repeat('c', 101), 'reason' => 'x']],
+            'int-code' => [['index' => 1, 'product_code' => 123, 'reason' => 'x']],
+            'missing-reason' => [['index' => 1, 'product_code' => 'a']],
+            'long-reason' => [['index' => 1, 'product_code' => 'a', 'reason' => str_repeat('r', 201)]],
+            'array-reason' => [['index' => 1, 'product_code' => 'a', 'reason' => ['raw' => 'payload']]],
+        ];
+
+        foreach ($malformed as $label => $invalidItems) {
+            $name = $write("bad-{$label}.json", ['data' => ['pricelist' => [$validItem]], 'invalid_items' => $invalidItems]);
+            $exit = Artisan::call('iak:catalog-match', ['--dry-run' => true, '--catalog' => $name, '--json' => true]);
+            expect($exit)->toBe(1, "malformed invalid_items '{$label}' harus ditolak");
+        }
+
+        // Snapshot valid: metadata + invalid_items (kunci asing diabaikan) tidak membuat item valid menjadi invalid
+        $name = $write('good-invalid.json', [
+            'metadata' => ['source' => 'iak_sandbox', 'status_filter' => 'active'],
+            'data' => ['pricelist' => [$validItem]],
+            'invalid_items' => [['index' => 1, 'product_code' => 'zz9', 'reason' => 'Harga tidak valid', 'raw' => 'SECRET-RAW']],
+        ]);
+        $exit = Artisan::call('iak:catalog-match', ['--dry-run' => true, '--catalog' => $name, '--json' => true]);
+        $output = Artisan::output();
+        $report = json_decode($output, true);
+
+        expect($exit)->toBe(0)
+            ->and($output)->not->toContain('SECRET-RAW')
+            ->and($report['summary']['VERIFIED_MATCH'])->toBe(1)
+            ->and($report['summary']['invalid_catalog_entries'])->toBe(1)
+            ->and($report['summary']['sku_collisions'])->toBe(0);
+    } finally {
+        File::delete($files);
+    }
+
+    Http::assertNothingSent();
+});
+
+it('treats empty snapshot catalogs as CATALOG_NOT_AVAILABLE with every product NOT_VERIFIED', function () {
+    Http::fake();
+    $ml = makeMatchProduct('mobile-legends', 'Mobile Legends', '86 Diamonds', true);
+    $ff = makeMatchProduct('free-fire', 'Free Fire', '70 Diamonds', false, '10000.00');
+
+    // Matcher langsung
+    $empty = new IakPriceListResult(items: [], receivedCount: 0, validCount: 0, invalidCount: 0, duplicateCount: 0, activeCount: 0, nonActiveCount: 0);
+    $direct = app(IakCatalogMatcher::class)->match(collect([$ml, $ff]), $empty);
+
+    expect($direct->catalogAvailable)->toBeFalse()
+        ->and($direct->statusCode)->toBe('CATALOG_NOT_AVAILABLE')
+        ->and($direct->summaryCounts[IakCatalogMatchStatus::NOT_VERIFIED->value])->toBe(2)
+        ->and($direct->summaryCounts[IakCatalogMatchStatus::NO_MATCH->value])->toBe(0)
+        ->and($direct->candidates[0]->unresolvedIssues)->toContain('catalog_empty');
+
+    // Via command: pricelist kosong, dan pricelist kosong yang hanya berisi invalid_items
+    $dir = storage_path('app/iak-catalogs');
+    File::ensureDirectoryExists($dir);
+
+    try {
+        File::put($dir.'/empty-snapshot.json', (string) json_encode(['data' => ['pricelist' => []], 'invalid_items' => []]));
+        File::put($dir.'/only-invalid.json', (string) json_encode([
+            'data' => ['pricelist' => []],
+            'invalid_items' => [['index' => 0, 'product_code' => 'x1', 'reason' => 'Harga tidak valid']],
+        ]));
+
+        $expectedTotal = Product::count();
+
+        foreach (['empty-snapshot.json' => 0, 'only-invalid.json' => 1] as $name => $invalidCount) {
+            $exit = Artisan::call('iak:catalog-match', ['--dry-run' => true, '--catalog' => $name, '--json' => true]);
+            $report = json_decode(Artisan::output(), true);
+
+            expect($exit)->toBe(0)
+                ->and($report['catalog_available'])->toBeFalse()
+                ->and($report['status_code'])->toBe('CATALOG_NOT_AVAILABLE')
+                ->and($report['summary']['NOT_VERIFIED'])->toBe($expectedTotal)
+                ->and($report['summary']['NO_MATCH'])->toBe(0)
+                ->and($report['summary']['VERIFIED_MATCH'])->toBe(0)
+                ->and($report['summary']['invalid_catalog_entries'])->toBe($invalidCount);
+        }
+    } finally {
+        File::delete([$dir.'/empty-snapshot.json', $dir.'/only-invalid.json']);
     }
 
     Http::assertNothingSent();

@@ -7,12 +7,19 @@ use App\Models\Product;
 use App\Services\TopUp\Iak\IakCatalogMatcher;
 use App\Services\TopUp\Iak\IakPriceListItem;
 use App\Services\TopUp\Iak\IakPriceListResult;
+use App\Services\TopUp\Iak\IakPriceListSnapshotExporter;
 use Illuminate\Console\Command;
 use Illuminate\Support\Str;
 
 class IakCatalogMatchCommand extends Command
 {
-    private const MAX_CATALOG_BYTES = 5242880; // 5 MB
+    private const MAX_CATALOG_BYTES = IakPriceListSnapshotExporter::MAX_SNAPSHOT_BYTES; // 5 MB, identik dengan batas exporter
+
+    private const MAX_SNAPSHOT_INVALID_ENTRIES = 50000;
+
+    private const MAX_INVALID_REASON_LENGTH = 200;
+
+    private const MAX_PRODUCT_CODE_LENGTH = 100;
 
     private const MAX_JSON_DEPTH = 32;
 
@@ -163,15 +170,71 @@ class IakCatalogMatchCommand extends Command
             return null;
         }
 
-        return $this->parseCatalogItems($rawItems);
+        $snapshotInvalidItems = $this->parseSnapshotInvalidItems($decoded['invalid_items'] ?? null);
+        if ($snapshotInvalidItems === null) {
+            $this->error('Struktur invalid_items pada snapshot katalog tidak valid.');
+
+            return null;
+        }
+
+        return $this->parseCatalogItems($rawItems, $snapshotInvalidItems);
+    }
+
+    /**
+     * Validasi ketat entri invalid_items dari snapshot export. Fail-closed: satu entri rusak menolak
+     * seluruh snapshot, karena membuang entri dapat menyembunyikan collision SKU.
+     *
+     * @return list<array{index: int, product_code: ?string, reason: string}>|null
+     */
+    private function parseSnapshotInvalidItems(mixed $raw): ?array
+    {
+        if ($raw === null) {
+            return [];
+        }
+
+        if (! is_array($raw) || count($raw) > self::MAX_SNAPSHOT_INVALID_ENTRIES) {
+            return null;
+        }
+
+        $entries = [];
+
+        foreach ($raw as $entry) {
+            if (! is_array($entry)) {
+                return null;
+            }
+
+            $index = $entry['index'] ?? null;
+            if (! is_int($index) || $index < 0) {
+                return null;
+            }
+
+            $code = $entry['product_code'] ?? null;
+            if ($code !== null) {
+                if (! is_string($code) || strlen($code) > self::MAX_PRODUCT_CODE_LENGTH) {
+                    return null;
+                }
+                $code = trim($code);
+                $code = $code === '' ? null : $code;
+            }
+
+            $reason = $entry['reason'] ?? null;
+            if (! is_string($reason) || trim($reason) === '' || strlen($reason) > self::MAX_INVALID_REASON_LENGTH) {
+                return null;
+            }
+
+            $entries[] = ['index' => $index, 'product_code' => $code, 'reason' => trim($reason)];
+        }
+
+        return $entries;
     }
 
     /**
      * Kept aligned with IakClient::normalizePriceList() so local snapshots never accept items rejected by the official normalizer.
      *
      * @param  array<int|string, mixed>  $rawItems
+     * @param  list<array{index: int, product_code: ?string, reason: string}>  $snapshotInvalidItems
      */
-    private function parseCatalogItems(array $rawItems): IakPriceListResult
+    private function parseCatalogItems(array $rawItems, array $snapshotInvalidItems = []): IakPriceListResult
     {
         $items = [];
         $invalidItems = [];
@@ -258,9 +321,17 @@ class IakCatalogMatchCommand extends Command
             );
         }
 
+        foreach ($snapshotInvalidItems as $snapshotInvalid) {
+            if (stripos($snapshotInvalid['reason'], 'dup') !== false) {
+                $duplicateCount++;
+            }
+        }
+
+        $invalidItems = array_merge($invalidItems, $snapshotInvalidItems);
+
         return new IakPriceListResult(
             items: $items,
-            receivedCount: count($rawItems),
+            receivedCount: count($rawItems) + count($snapshotInvalidItems),
             validCount: count($items),
             invalidCount: count($invalidItems),
             duplicateCount: $duplicateCount,

@@ -62,6 +62,11 @@ class IakCatalogMatcher
             return $this->buildUnavailableReport($products);
         }
 
+        // Katalog tanpa item valid tidak membuktikan SKU tidak ada; jangan simpulkan NO_MATCH.
+        if ($priceList->items === []) {
+            return $this->buildUnavailableReport($products, 'catalog_empty', $priceList->invalidCount);
+        }
+
         $collidedCodes = $this->detectSkuCollisions($priceList);
         $duplicateInternalKeys = $this->detectDuplicateInternalDenominations($products);
 
@@ -121,8 +126,11 @@ class IakCatalogMatcher
     /**
      * @param  Collection<int, Product>  $products
      */
-    private function buildUnavailableReport(Collection $products): IakCatalogMatchReport
-    {
+    private function buildUnavailableReport(
+        Collection $products,
+        string $issue = 'catalog_not_available',
+        int $invalidEntries = 0,
+    ): IakCatalogMatchReport {
         $candidates = [];
 
         foreach ($products as $product) {
@@ -142,7 +150,7 @@ class IakCatalogMatcher
                 matchedItem: null,
                 matchStatus: IakCatalogMatchStatus::NOT_VERIFIED,
                 evidence: [],
-                unresolvedIssues: ['catalog_not_available'],
+                unresolvedIssues: [$issue],
             );
         }
 
@@ -158,7 +166,7 @@ class IakCatalogMatcher
                 IakCatalogMatchStatus::NOT_VERIFIED->value => $products->count(),
             ],
             collisionCount: 0,
-            invalidCatalogEntries: 0,
+            invalidCatalogEntries: $invalidEntries,
             collisions: [],
             candidates: $candidates,
         );

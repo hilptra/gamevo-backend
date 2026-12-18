@@ -3,16 +3,19 @@
 namespace App\Console\Commands;
 
 use App\Services\TopUp\Iak\IakClient;
+use App\Services\TopUp\Iak\IakPriceListSnapshotExporter;
 use Illuminate\Console\Command;
 use Throwable;
 
 class IakPriceListCommand extends Command
 {
-    protected $signature = 'iak:price-list {--status=active : Status produk IAK (active, all, non-active)}';
+    protected $signature = 'iak:price-list
+                            {--status=active : Status produk IAK (active, all, non-active)}
+                            {--export : Ekspor snapshot katalog ter-normalisasi ke storage/app/iak-catalogs/}';
 
     protected $description = 'Ambil dan tampilkan preview read-only katalog Price List IAK Sandbox tanpa mengubah database.';
 
-    public function handle(IakClient $client): int
+    public function handle(IakClient $client, IakPriceListSnapshotExporter $exporter): int
     {
         $rawStatus = strtolower(trim((string) ($this->option('status') ?? 'active')));
         $apiStatus = $rawStatus === 'non-active' ? 'non active' : $rawStatus;
@@ -58,6 +61,19 @@ class IakPriceListCommand extends Command
 
         if ($result->invalidCount > 0 || $result->duplicateCount > 0) {
             $this->warn('Terdapat item invalid atau duplikat pada respons Price List; item tersebut tidak dimasukkan ke daftar SKU valid.');
+        }
+
+        if ($this->option('export')) {
+            try {
+                $exported = $exporter->export($result, $apiStatus);
+            } catch (Throwable $e) {
+                $this->error($e->getMessage());
+
+                return self::FAILURE;
+            }
+
+            $this->info("Snapshot exported: {$exported['filename']}");
+            $this->line("Dry-run command: php artisan iak:catalog-match --dry-run --catalog={$exported['filename']} --json");
         }
 
         return self::SUCCESS;
