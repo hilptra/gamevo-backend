@@ -97,9 +97,9 @@ php artisan serve
 
 **Terminal 2 — Queue Worker (`topup-game-backend`):**
 ```powershell
-php artisan queue:work
+php artisan queue:work database --tries=3 --sleep=3 --timeout=60
 ```
-> Job fulfillment `ProcessTopUp` berjalan secara asynchronous melalui database queue (`QUEUE_CONNECTION=database`). Jika Terminal 2 tidak aktif, pembayaran yang sudah lunas (`PAID`) akan tertahan menunggu worker memproses top-up.
+> Job fulfillment `ProcessTopUp` berjalan secara asynchronous melalui database queue (`QUEUE_CONNECTION=database`). Opsi `--tries=3 --sleep=3 --timeout=60` selaras dengan `ProcessTopUp::$tries = 3`, `$timeout = 60`, dan `DB_QUEUE_RETRY_AFTER=90` pada `config/queue.php`. Jika Terminal 2 tidak aktif, pembayaran yang sudah lunas (`PAID`) akan tertahan menunggu worker memproses top-up.
 
 **Terminal 3 — Frontend (`topup-game-frontend`):**
 ```powershell
@@ -117,33 +117,34 @@ Agar Midtrans Sandbox dapat mengirim notification webhook ke backend lokal:
    ngrok http 8000
    ```
 2. Salin URL HTTPS ngrok (misalnya `https://<id>.ngrok-free.app`) dan pasang Notification URL pada **Midtrans Sandbox Dashboard**:
-   `https://<id>.ngrok-free.app/api/webhooks/midtrans`
+   `https://<id>.ngrok-free.app/api/webhooks/payment`
 3. Jika diperlukan agar request proxy/ngrok terbaca dengan benar di backend lokal, sesuaikan `TRUSTED_PROXIES` pada `.env` lokal sesuai kebutuhan environment Anda (jangan gunakan konfigurasi permisif di lingkungan non-lokal tanpa kontrol proxy).
-4. Jika Anda menjalankan demo tanpa ngrok (atau webhook tertunda), status pembayaran tetap dapat disinkronkan melalui perintah rekonsiliasi (`php artisan payments:reconcile`).
+4. Jika Anda menjalankan demo tanpa ngrok (atau webhook tertunda), status pembayaran tetap dapat disinkronkan secara manual per target menggunakan perintah rekonsiliasi (`php artisan payments:reconcile --payment=<id>` atau `php artisan payments:reconcile --order=<midtrans_order_id>`).
 
 ---
 
-## 6. Alur Demonstrasi End-to-End (10 Langkah) & Transparansi Simulasi
+## 6. Alur Demonstrasi End-to-End (11 Langkah) & Transparansi Simulasi
 
 Ikuti alur berikut saat melakukan demo ke reviewer:
 
 1. **Akses Katalog & Pilih Game/Produk:** Buka frontend (`http://localhost:3000`), pilih game dan nominal produk yang diinginkan.
 2. **Validasi Akun Game (Limitation Notice):** Masukkan User ID (dan Server ID jika game memerlukannya).
    - **Batasan Penting:** Endpoint `POST /api/games/{game}/validate-account` (`OrderService::validateGameAccount()`) saat ini bersifat **format-only / MVP stub** (menghasilkan placeholder seperti `Player_` + 4 karakter terakhir), **bukan** verifikasi live ke server publisher game.
-3. **Checkout & Pembuatan Order:** Buat order sebagai customer (atau login customer), sistem membuat order beserta payment record dan Snap token Midtrans Sandbox.
-4. **Pembayaran via Midtrans Snap Sandbox:** Klik tombol bayar untuk membuka popup Midtrans Snap Sandbox dan selesaikan simulasi pembayaran (misalnya Virtual Account / QRIS / e-wallet simulator di Midtrans Sandbox).
-5. **Webhook / Status Pembayaran `PAID`:** Midtrans mengirim webhook ke `/api/webhooks/midtrans` (atau disinkronkan manual dengan `payments:reconcile`). Status pembayaran berubah menjadi `PAID`.
+3. **Pembuatan Order (`POST /api/orders`):** Submit checkout di halaman `/checkout`; backend memvalidasi produk/game aktif dan mengunci `product_name_snapshot` serta `price_snapshot` dengan status order awal `pending`.
+4. **Inisiasi Pembayaran (`POST /api/payments`):** Pada halaman `/payment/[orderId]`, frontend memanggil `POST /api/payments` untuk membuat atau menggunakan ulang record `Payment` aktif serta memperoleh `snap_token` Midtrans Sandbox.
+5. **Pembayaran via Midtrans Snap Sandbox:** Customer membuka popup Midtrans Snap Sandbox menggunakan `snap_token` tersebut dan menyelesaikan simulasi pembayaran (misalnya Virtual Account / QRIS / e-wallet simulator di Midtrans Sandbox).
+6. **Webhook `/api/webhooks/payment` & Status Pembayaran `PAID`:** Midtrans mengirim notification ke `POST /api/webhooks/payment` (atau disinkronkan manual dengan `php artisan payments:reconcile --payment=<id>` / `--order=<midtrans_order_id>`). Status `Payment` berubah menjadi `PAID`.
    - **Prinsip Penting:** Status `PAID` menandakan **pembayaran telah lunas**, **bukan** berarti top-up langsung `SUCCESS`.
-6. **Eksekusi Asynchronous `ProcessTopUp`:** Webhook/rekonsiliasi mendispatch job `ProcessTopUp` ke queue (`Terminal 2`), yang memanggil `MockTopUpProvider` (dengan delay simulasi `sleep(1)`).
-7. **Verifikasi Transparansi Simulasi di Customer UI:** Buka halaman detail/riwayat order customer.
+7. **Eksekusi Asynchronous `ProcessTopUp`:** Webhook/rekonsiliasi mendispatch job `ProcessTopUp` ke queue (`Terminal 2`), yang memanggil `MockTopUpProvider` (dengan delay simulasi `sleep(1)`).
+8. **Verifikasi Transparansi Simulasi di Customer UI:** Buka halaman detail/riwayat order customer (`/orders` atau `/orders/[id]`).
    - Backend API (`OrderResource`, serta `AdminOrderResource` dan `AdminTopUpResource`) menyertakan metadata `is_simulated` (`boolean`) dan `environment` (`"demo" | null`).
    - Frontend (`isSimulatedTopUp()`) hanya menampilkan badge **`Simulasi Demo`** ketika `is_simulated === true` (transaksi historis atau non-mock tidak dilabeli secara keliru).
-8. **Verifikasi Batasan Item & Voucher:** Jelaskan secara jujur kepada reviewer bahwa:
+9. **Verifikasi Batasan Item & Voucher:** Jelaskan secara jujur kepada reviewer bahwa:
    - Produk direct top-up tidak mengirimkan item ke akun game asli karena menggunakan `MockTopUpProvider`.
    - Produk voucher seperti **Steam Wallet** pada mode `MockTopUpProvider` **tidak menghasilkan atau mengirimkan kode PIN / Serial Number (SN) asli**.
-9. **Verifikasi Panel Admin:** Login ke `/admin` menggunakan akun yang dibuat lewat `php artisan app:create-admin`. Periksa:
-   - Dashboard analytics, Orders, Payments, Top-Up Transactions (terlihat metadata simulasi), Users, dan Audit Logs.
-10. **Tutup Sesi Demo / Inspeksi Logs:** Periksa log aplikasi atau output worker bila ingin menunjukkan jejak audit dan ketahanan concurrency lock (`Order -> Payment -> TopUpTransaction`).
+10. **Verifikasi Panel Admin:** Login ke `/admin` menggunakan akun yang dibuat lewat `php artisan app:create-admin`. Periksa:
+    - Dashboard analytics, Orders, Payments, Top-Up Transactions (terlihat metadata simulasi), Users, dan Audit Logs.
+11. **Tutup Sesi Demo / Inspeksi Logs:** Periksa log aplikasi atau output worker bila ingin menunjukkan jejak audit dan ketahanan concurrency lock (`Order -> Payment -> TopUpTransaction`).
 
 ---
 
@@ -151,7 +152,7 @@ Ikuti alur berikut saat melakukan demo ke reviewer:
 
 ### A. Pemantauan Queue dan Logs
 
-- Periksa terminal `php artisan queue:work` untuk melihat job `ProcessTopUp` yang berjalan.
+- Periksa terminal `php artisan queue:work database --tries=3 --sleep=3 --timeout=60` untuk melihat job `ProcessTopUp` yang berjalan.
 - Periksa job gagal melalui:
   ```powershell
   php artisan queue:failed
@@ -160,14 +161,18 @@ Ikuti alur berikut saat melakukan demo ke reviewer:
 
 ### B. Perbedaan `payments:reconcile` vs `topups:recover`
 
-Gunakan perintah berikut sesuai masalah yang terjadi:
+Kedua perintah operasional ini dirancang hanya untuk **satu target spesifik per eksekusi** — keduanya **wajib** menerima parameter target yang valid dan tidak dapat dijalankan tanpa parameter (eksekusi massal dilarang secara default dan akan gagal dengan `exit code 1`):
 
-1. **`php artisan payments:reconcile`**
-   - **Fokus:** Menyelaraskan status **Payment** dengan status aktual di **Midtrans Sandbox** (misalnya webhook gagal terkirim, ngrok mati saat bayar, atau status pembayaran masih `pending`/`unpaid` di database padahal di Midtrans sudah `settlement`).
-   - Bila Midtrans menyatakan pembayaran valid dan lunas, rekonsiliasi memperbarui status pembayaran secara monotonik dan memicu pemrosesan fulfillment yang belum berjalan.
+1. **`php artisan payments:reconcile --payment=<id>`** atau **`php artisan payments:reconcile --order=<midtrans_order_id>`**
+   - **Opsi wajib (pilih salah satu atau keduanya):**
+     - `--payment=<id>`: ID payment lokal berupa bilangan bulat positif (`[1-9]\d*`).
+     - `--order=<midtrans_order_id>`: `midtrans_order_id` yang dikirim ke Midtrans (tidak boleh kosong).
+   - **Fokus:** Menyelaraskan status satu **Payment** dengan status aktual di **Midtrans Sandbox** (misalnya webhook gagal terkirim, ngrok mati saat bayar, atau status pembayaran masih `pending` di database padahal di Midtrans sudah `settlement`).
+   - Bila Midtrans menyatakan pembayaran valid dan lunas, rekonsiliasi memperbarui status pembayaran secara monotonik dan mendispatch `ProcessTopUp` jika fulfillment belum berjalan.
 
-2. **`php artisan topups:recover`**
-   - **Fokus:** Menangani **TopUpTransaction** yang sudah dibayar (`PAID`) tetapi fulfillment-nya tertahan, gagal sementara, atau memerlukan recovery/inquiry aman sesuai aturan eligibilitas `TopUpRecoveryService`.
+2. **`php artisan topups:recover --order=<order_number>`**
+   - **Opsi wajib:** `--order=<order_number>` (`order_number` internal yang tidak boleh kosong).
+   - **Fokus:** Menangani satu **TopUpTransaction** yang sudah dibayar (`PAID`) tetapi fulfillment-nya tertahan atau gagal sementara sesuai aturan eligibilitas `TopUpRecoveryService` (menolak transaksi yang berstatus `REFUNDED`, `reconciliation_required = true`, atau state ambigu).
 
 ### C. Penanganan Failed Top-Up, Late Settlement, & Refund
 
@@ -181,11 +186,11 @@ Gunakan perintah berikut sesuai masalah yang terjadi:
 
 | Gejala | Penyebab Umum | Langkah Penanganan |
 |---|---|---|
-| Status pembayaran `PAID`, tetapi top-up tetap pending/tidak selesai | `php artisan queue:work` belum berjalan atau worker mati | Jalankan `php artisan queue:work` di Terminal 2; cek `php artisan queue:failed` dan jalankan `php artisan topups:recover` bila perlu |
-| Pembayaran sudah diselesaikan di Snap Sandbox, tetapi status di aplikasi belum berubah | Webhook Midtrans tidak masuk (ngrok tidak aktif / URL webhook salah / signature key tidak cocok) | Pastikan ngrok aktif & mengarah ke port `8000`, cek URL `/api/webhooks/midtrans` di Midtrans Sandbox, cek `MIDTRANS_SIGNATURE_KEY`, lalu jalankan `php artisan payments:reconcile` |
+| Status pembayaran `PAID`, tetapi top-up tetap pending/tidak selesai | Queue worker belum berjalan atau worker mati | Jalankan `php artisan queue:work database --tries=3 --sleep=3 --timeout=60` di Terminal 2; cek `php artisan queue:failed` dan jalankan `php artisan topups:recover --order=<order_number>` bila perlu |
+| Pembayaran sudah diselesaikan di Snap Sandbox, tetapi status di aplikasi belum berubah | Webhook Midtrans tidak masuk (ngrok tidak aktif / URL webhook salah / signature key tidak cocok) | Pastikan ngrok aktif & mengarah ke port `8000`, cek URL `POST /api/webhooks/payment` di Midtrans Sandbox, cek `MIDTRANS_SIGNATURE_KEY`, lalu jalankan `php artisan payments:reconcile --payment=<id>` atau `--order=<midtrans_order_id>` |
 | Error autentikasi / gagal membuat Snap Token | Kredensial Midtrans Sandbox salah atau menggunakan key Production padahal `MIDTRANS_IS_PRODUCTION=false` | Verifikasi `MIDTRANS_SERVER_KEY` dan `MIDTRANS_CLIENT_KEY` dari tab **Sandbox** di Midtrans Dashboard, pastikan `MIDTRANS_IS_PRODUCTION=false` |
 | Perintah `php artisan app:create-admin` ditolak | `APP_ENV` bukan `local` atau email sudah terdaftar sebagai `customer` | Pastikan `APP_ENV=local` di `.env` dan gunakan email khusus admin yang belum terdaftar sebagai customer |
-| Muncul status `reconciling` pada transaksi top-up | Outcome fulfillment belum pasti dan memerlukan inquiry / review | **Jangan retry secara membabi buta.** Periksa log dan ikuti alur inquiry/recovery aman (`topups:recover`) |
+| Muncul status `reconciling` pada transaksi top-up | Outcome fulfillment belum pasti dan memerlukan inquiry / review | **Jangan retry secara membabi buta.** Periksa log; `php artisan topups:recover --order=<order_number>` sengaja menolak transaksi dengan `reconciliation_required = true` agar tidak terjadi submission ganda |
 | Mengira IAK akan memproses top-up saat demo | Integrasi IAK memang belum diaktifkan pada alur fulfillment demo | Pastikan `TOPUP_PROVIDER=mock`, `IAK_ENABLED=false`, dan `IAK_CALLBACK_ENABLED=false`. Fitur IAK yang ada saat ini hanya fondasi terisolasi (adapter, callback inbox, price-list discovery/matcher) |
 
 ---

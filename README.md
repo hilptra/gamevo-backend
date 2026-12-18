@@ -238,7 +238,7 @@ php vendor/bin/pest -c phpunit.pgsql.xml
 - [Scheduler Operations](docs/SCHEDULER_OPERATIONS.md) — Operasional cron tunggal dan status `routes/console.php`.
 - [Safe Batch Sweep Design](docs/SAFE_BATCH_SWEEP_DESIGN.md) — Spesifikasi desain command batch reconciliation/recovery (belum diimplementasikan).
 - [PostgreSQL Backup & Recovery Runbook](docs/DATABASE_BACKUP_RECOVERY.md) — Prosedur `pg_dump`, retensi, dan restore terisolasi.
-- [Entity Relationship Diagram (ERD)](docs/erd.md) — Diagram relasi database awal proyek.
+- [Entity Relationship Diagram (ERD)](docs/erd.md) — Entity Relationship Diagram dan struktur database aktual berdasarkan migration.
 - [Requirements Document](docs/requirement.md) — Dokumen spesifikasi awal proyek.
 - [User Flow](docs/userflow.md) — Diagram alur pengguna & transaksi awal proyek.
 - [Template Supervisor Worker](docs/deployment/supervisor/topup-game-worker.conf.example)
