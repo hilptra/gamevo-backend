@@ -54,12 +54,14 @@ class MockTopUpProvider implements ProvidesTopUpIdentity, SupportsTopUpStatusInq
             'response_payload' => [
                 'provider' => $this->providerName(),
                 'mode' => $mode,
+                'is_simulated' => true,
+                'environment' => 'demo',
                 'idempotency_key' => $resolvedIdempotencyKey,
                 'processed_at' => now()->toIso8601String(),
                 'message' => match ($result) {
-                    'success' => 'Top up berhasil diproses.',
-                    'pending' => 'Top up sedang diproses oleh provider.',
-                    'failed' => 'Top up gagal, saldo provider tidak mencukupi.',
+                    'success' => 'Simulasi top-up berhasil. Tidak ada pengiriman produk melalui provider eksternal.',
+                    'pending' => 'Simulasi top-up masih tertunda (pending). Tidak ada pengiriman produk melalui provider eksternal.',
+                    'failed' => 'Simulasi top-up gagal sesuai mode demo. Tidak ada pengiriman produk melalui provider eksternal.',
                 },
             ],
         ];
@@ -96,15 +98,17 @@ class MockTopUpProvider implements ProvidesTopUpIdentity, SupportsTopUpStatusInq
             responsePayload: [
                 'provider' => $this->providerName(),
                 'mode' => $mode,
+                'is_simulated' => true,
+                'environment' => 'demo',
                 'inquiry' => true,
                 'idempotency_key' => $resolvedKey,
                 'checked_at' => now()->toIso8601String(),
             ],
             reason: match ($status) {
-                TopUpStatusInquiryResult::STATUS_SUCCESS => 'Mock inquiry: transaksi selesai.',
-                TopUpStatusInquiryResult::STATUS_FAILED => 'Mock inquiry: transaksi gagal definitif.',
-                TopUpStatusInquiryResult::STATUS_PENDING => 'Mock inquiry: transaksi masih diproses.',
-                default => 'Mock inquiry: status transaksi tidak diketahui.',
+                TopUpStatusInquiryResult::STATUS_SUCCESS => 'Simulasi inquiry: transaksi demo selesai tanpa pengiriman eksternal.',
+                TopUpStatusInquiryResult::STATUS_FAILED => 'Simulasi inquiry: transaksi demo gagal definitif tanpa pengiriman eksternal.',
+                TopUpStatusInquiryResult::STATUS_PENDING => 'Simulasi inquiry: transaksi demo masih tertunda.',
+                default => 'Simulasi inquiry: status transaksi demo tidak diketahui.',
             },
         );
     }

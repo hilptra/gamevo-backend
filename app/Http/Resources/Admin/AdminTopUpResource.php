@@ -3,6 +3,7 @@
 namespace App\Http\Resources\Admin;
 
 use App\Enums\PaymentStatus;
+use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -16,6 +17,8 @@ class AdminTopUpResource extends JsonResource
     public function toArray(Request $request): array
     {
         $reconciliationReason = $this->resolveReconciliationReason();
+        $isSimulated = $this->provider === TopUpProviderManager::DRIVER_MOCK
+            || (bool) ($this->response_payload['is_simulated'] ?? false);
 
         return [
             'id' => $this->id,
@@ -23,6 +26,8 @@ class AdminTopUpResource extends JsonResource
             'provider' => $this->provider,
             'provider_reference_id' => $this->provider_reference_id,
             'status' => $this->status,
+            'is_simulated' => $isSimulated,
+            'environment' => $isSimulated ? 'demo' : null,
             'attempt_count' => (int) $this->attempt_count,
             'submitted_at' => $this->submitted_at?->toIso8601String(),
             'reconciliation_required' => (bool) $this->reconciliation_required,

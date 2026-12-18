@@ -3,6 +3,7 @@
 namespace App\Http\Resources;
 
 use App\Enums\PaymentStatus;
+use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -27,6 +28,11 @@ class OrderResource extends JsonResource
             ? (string) $topUpTransaction->status
             : null;
 
+        $isSimulated = $topUpTransaction !== null && (
+            $topUpTransaction->provider === TopUpProviderManager::DRIVER_MOCK
+            || (bool) ($topUpTransaction->response_payload['is_simulated'] ?? false)
+        );
+
         return [
             'id' => $this->id,
             'order_number' => $this->order_number,
@@ -39,6 +45,8 @@ class OrderResource extends JsonResource
             'status' => $this->status,
             'payment_status' => $paymentStatus,
             'top_up_status' => $topUpStatus,
+            'is_simulated' => $isSimulated,
+            'environment' => $isSimulated ? 'demo' : null,
             'failure_message' => $this->resolveSafeFailureMessage($paymentStatus, $topUpStatus),
             'created_at' => $this->created_at,
         ];

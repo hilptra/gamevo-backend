@@ -4,6 +4,7 @@ namespace App\Http\Resources\Admin;
 
 use App\Enums\PaymentStatus;
 use App\Models\Payment;
+use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -40,14 +41,25 @@ class AdminOrderResource extends JsonResource
             ] : null),
             'latest_payment' => $this->whenLoaded('payment', fn () => $this->payment ? $this->mapPayment($this->payment) : null),
             'payments' => $this->whenLoaded('payments', fn () => $this->payments->map(fn (Payment $payment): array => $this->mapPayment($payment))->values()),
-            'top_up_transaction' => $this->whenLoaded('topUpTransaction', fn () => $this->topUpTransaction ? [
-                'provider' => $this->topUpTransaction->provider,
-                'provider_reference_id' => $this->topUpTransaction->provider_reference_id,
-                'status' => $this->topUpTransaction->status,
-                'attempt_count' => (int) $this->topUpTransaction->attempt_count,
-                'submitted_at' => $this->topUpTransaction->submitted_at?->toIso8601String(),
-                'reconciliation_required' => (bool) $this->topUpTransaction->reconciliation_required,
-            ] : null),
+            'top_up_transaction' => $this->whenLoaded('topUpTransaction', function (): ?array {
+                if (! $this->topUpTransaction) {
+                    return null;
+                }
+
+                $isSimulated = $this->topUpTransaction->provider === TopUpProviderManager::DRIVER_MOCK
+                    || (bool) ($this->topUpTransaction->response_payload['is_simulated'] ?? false);
+
+                return [
+                    'provider' => $this->topUpTransaction->provider,
+                    'provider_reference_id' => $this->topUpTransaction->provider_reference_id,
+                    'status' => $this->topUpTransaction->status,
+                    'is_simulated' => $isSimulated,
+                    'environment' => $isSimulated ? 'demo' : null,
+                    'attempt_count' => (int) $this->topUpTransaction->attempt_count,
+                    'submitted_at' => $this->topUpTransaction->submitted_at?->toIso8601String(),
+                    'reconciliation_required' => (bool) $this->topUpTransaction->reconciliation_required,
+                ];
+            }),
             'needs_reconciliation' => $this->computeNeedsReconciliation(),
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
