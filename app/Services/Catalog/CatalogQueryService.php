@@ -9,9 +9,15 @@ use App\Models\Platform;
 use App\Models\Tag;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 class CatalogQueryService
 {
+    public const ACTIVE_FILTER_OPTIONS_CACHE_KEY = 'catalog:public:filter_options:v1';
+
+    public const ACTIVE_FILTER_OPTIONS_CACHE_TTL_SECONDS = 300;
+
     /**
      * Apply optional catalog filters to an active games query.
      *
@@ -76,11 +82,43 @@ class CatalogQueryService
     }
 
     /**
-     * Load active catalog filter options from database and ProductType enum.
+     * Load active catalog filter options from cache or database and ProductType enum.
      *
      * @return array<string, mixed>
      */
     public function getActiveFilterOptions(): array
+    {
+        return Cache::remember(
+            self::ACTIVE_FILTER_OPTIONS_CACHE_KEY,
+            self::ACTIVE_FILTER_OPTIONS_CACHE_TTL_SECONDS,
+            fn (): array => $this->loadActiveFilterOptions()
+        );
+    }
+
+    /**
+     * Invalidate cached active catalog filter options after the active transaction commits.
+     */
+    public function invalidateActiveFilterOptionsCache(): void
+    {
+        self::forgetActiveFilterOptionsCache();
+    }
+
+    /**
+     * Forget cached active catalog filter options after the active transaction commits.
+     */
+    public static function forgetActiveFilterOptionsCache(): void
+    {
+        DB::afterCommit(static function (): void {
+            Cache::forget(self::ACTIVE_FILTER_OPTIONS_CACHE_KEY);
+        });
+    }
+
+    /**
+     * Query active catalog filter options from database and ProductType enum.
+     *
+     * @return array<string, mixed>
+     */
+    private function loadActiveFilterOptions(): array
     {
         $platforms = Platform::query()
             ->where('is_active', true)

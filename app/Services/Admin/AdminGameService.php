@@ -8,6 +8,7 @@ use App\Models\Genre;
 use App\Models\Platform;
 use App\Models\Tag;
 use App\Models\User;
+use App\Services\Catalog\CatalogQueryService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -28,6 +29,7 @@ class AdminGameService
 
     public function __construct(
         private readonly AdminAuditLogger $auditLogger,
+        private readonly CatalogQueryService $catalogQueryService,
     ) {}
 
     /**
@@ -116,6 +118,8 @@ class AdminGameService
                 ], static fn ($value) => $value !== null),
                 $request
             );
+
+            $this->catalogQueryService->invalidateActiveFilterOptionsCache();
 
             return $loaded;
         });
@@ -209,6 +213,10 @@ class AdminGameService
                 $request
             );
 
+            if ($changedFields !== []) {
+                $this->catalogQueryService->invalidateActiveFilterOptionsCache();
+            }
+
             return $loaded;
         });
     }
@@ -248,6 +256,8 @@ class AdminGameService
                 $request
             );
 
+            $this->catalogQueryService->invalidateActiveFilterOptionsCache();
+
             return $loaded;
         });
     }
@@ -284,6 +294,8 @@ class AdminGameService
                 ],
                 $request
             );
+
+            $this->catalogQueryService->invalidateActiveFilterOptionsCache();
         });
     }
 

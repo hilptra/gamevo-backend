@@ -7,6 +7,7 @@ use App\Exceptions\ProductHasOrdersException;
 use App\Models\Game;
 use App\Models\Product;
 use App\Models\User;
+use App\Services\Catalog\CatalogQueryService;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -20,6 +21,7 @@ class AdminProductService
 
     public function __construct(
         private readonly AdminAuditLogger $auditLogger,
+        private readonly CatalogQueryService $catalogQueryService,
     ) {}
 
     /**
@@ -104,6 +106,8 @@ class AdminProductService
                 ],
                 $request
             );
+
+            $this->catalogQueryService->invalidateActiveFilterOptionsCache();
 
             return $loaded;
         });
@@ -201,6 +205,10 @@ class AdminProductService
                 $request
             );
 
+            if ($changedFields !== []) {
+                $this->catalogQueryService->invalidateActiveFilterOptionsCache();
+            }
+
             return $loaded;
         });
     }
@@ -240,6 +248,8 @@ class AdminProductService
                 $request
             );
 
+            $this->catalogQueryService->invalidateActiveFilterOptionsCache();
+
             return $loaded;
         });
     }
@@ -276,6 +286,8 @@ class AdminProductService
                 ],
                 $request
             );
+
+            $this->catalogQueryService->invalidateActiveFilterOptionsCache();
         });
     }
 
