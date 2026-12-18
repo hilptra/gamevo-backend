@@ -28,7 +28,7 @@ return [
 
     'allowed_headers' => ['Accept', 'Authorization', 'Content-Type', 'X-Requested-With'],
 
-    'exposed_headers' => [],
+    'exposed_headers' => ['Retry-After'],
 
     'max_age' => 0,
 
