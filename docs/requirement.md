@@ -1,5 +1,14 @@
 # Game Top-Up Platform — Requirements Document
 
+> **DOCUMENT STATUS: HISTORICAL MVP SPECIFICATION**
+>
+> - Dokumen ini merekam requirement awal saat perancangan MVP proyek.
+> - Beberapa scope dan arsitektur telah berubah selama pengembangan (termasuk pemisahan repository, penambahan panel admin lengkap, hardening concurrency, serta penghapusan scope mobile app).
+> - Kondisi implementasi terbaru dijelaskan pada [README Backend](../README.md), [ERD Aktual](erd.md), [User Flow](userflow.md), dan [Demo Runbook](DEMO_RUNBOOK.md).
+> - Checklist pada **Bagian 9** merupakan arsip spesifikasi awal dan **bukan** indikator status penyelesaian proyek saat ini.
+
+---
+
 ## 1. Deskripsi Proyek
 
 Game Top-Up Platform adalah sistem yang memungkinkan pengguna melakukan top-up
@@ -190,3 +199,16 @@ Customer lihat status di riwayat transaksi
 8. Next.js web app
 9. Flutter mobile app (versi minimal dulu)
 10. Polish, testing backend, deploy
+
+---
+
+## 11. Implementation Alignment Notes
+
+Bagian ini merangkum perbedaan faktual antara spesifikasi MVP awal di atas dengan kondisi implementasi repository saat ini (**Target Portfolio Status:** `READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`):
+
+- **Struktur Repository:** Tidak menggunakan monorepo 3 folder; proyek terdiri dari **dua repository terpisah**, yaitu `topup-game-backend` (Laravel 12, PHP 8.2+) dan `topup-game-frontend` (Next.js 16, React 19, TypeScript).
+- **Platform Web-Only:** Proyek portfolio saat ini bersifat **web-only**. Aplikasi mobile Flutter/Dart tidak menjadi bagian dari implementasi aktual.
+- **Database & Schema:** Berkembang dari 7 tabel MVP menjadi **16 tabel domain** (termasuk taxonomy `platforms`, `genres`, `tags` + pivot, `admin_audit_logs`, `product_provider_mappings`, dan `top_up_callback_logs`) serta **8 tabel infrastruktur Laravel/Sanctum** + `migrations`. Rincian aktual terdokumentasi di [erd.md](erd.md).
+- **Pembayaran & Fulfillment:** Pembayaran menggunakan **Midtrans Sandbox only**; fulfillment demo menggunakan **`MockTopUpProvider`** yang disimulasikan (`is_simulated=true`, `environment="demo"`), tanpa pengiriman item game atau kode voucher/PIN asli. Fondasi adapter IAK Sandbox, price-list matcher, dan callback event inbox sudah dibangun secara terisolasi dan nonaktif secara default.
+- **Panel Admin & API Hardening:** Tersedia 8 halaman Admin di frontend beserta API Admin backend terproteksi (`auth:sanctum`, `admin`, `throttle:admin`), audit logging admin, serta API manajemen `product_provider_mappings` pada backend.
+- **CI & Automated Testing:** GitHub Actions CI aktif pada kedua repository (`Backend CI`: `composer validate --strict`, Laravel Pint, dan Pest SQLite; `Frontend CI`: `next typegen`, `tsc --noEmit`, ESLint, unit tests Node `--test`, dan `pnpm build`).

@@ -21,7 +21,9 @@ Berdasarkan `config/database.php`, `.env.example`, dan audit PostgreSQL proyek:
 - **Database engine:** PostgreSQL `14+` (environment development lokal tervalidasi pada `PostgreSQL 14.5`).
 - **Schema aktif:** `public` (`search_path = 'public'`), encoding `UTF8`.
 - **Extensions:** `plpgsql` (standar). Tidak ada extension pihak ketiga seperti `pg_trgm` yang aktif saat ini.
-- **Tabel inti aplikasi:** `users`, `games`, `platforms`, `genres`, `tags`, `game_platform`, `game_genre`, `game_tag`, `products`, `orders`, `payments`, `top_up_transactions`, `payment_webhook_logs`, `admin_audit_logs`, `personal_access_tokens`, `jobs`, `failed_jobs`, `cache`, `sessions`, `migrations`.
+- **Tabel domain & operasional aplikasi (16 tabel):** `users`, `games`, `platforms`, `genres`, `tags`, `game_platform`, `game_genre`, `game_tag`, `products`, `product_provider_mappings`, `orders`, `payments`, `top_up_transactions`, `payment_webhook_logs`, `top_up_callback_logs`, `admin_audit_logs`.
+- **Tabel infrastruktur Laravel & Sanctum (9 tabel termasuk `migrations`):** `password_reset_tokens`, `sessions`, `cache`, `cache_locks`, `jobs`, `job_batches`, `failed_jobs`, `personal_access_tokens`, `migrations`.
+- **Hirarki dependensi foreign key:** `users → orders / admin_audit_logs`, `games → products → product_provider_mappings / orders`, `games ↔ game_platform / game_genre / game_tag`, serta `orders → payments / top_up_transactions`. Backup logis `pg_dump -Fc` mengambil snapshot seluruh schema secara atomik sehingga dependensi FK tetap konsisten (lihat juga [erd.md](erd.md)).
 
 ---
 
@@ -145,8 +147,8 @@ Setelah restore ke `<restore_db_name>` selesai, lakukan validasi tanpa mengubah 
 
 ### A. Database Integrity
 - [ ] Koneksi ke `<restore_db_name>` berhasil.
-- [ ] Seluruh tabel inti (`users`, `games`, `products`, `orders`, `payments`, `top_up_transactions`, `admin_audit_logs`, `migrations`) tersedia pada schema `public`.
-- [ ] Foreign keys, unique constraints, partial unique index (`payments_one_active_per_order_unique`), dan index sorting Phase 8.5 tersedia.
+- [ ] Seluruh 16 tabel domain (`users`, `games`, `platforms`, `genres`, `tags`, `game_platform`, `game_genre`, `game_tag`, `products`, `product_provider_mappings`, `orders`, `payments`, `top_up_transactions`, `payment_webhook_logs`, `top_up_callback_logs`, `admin_audit_logs`) serta tabel infrastruktur (`personal_access_tokens`, `jobs`, `failed_jobs`, `migrations`, dll.) tersedia pada schema `public`.
+- [ ] Foreign keys, unique constraints (`top_up_transactions_order_id_unique`, `top_up_transactions_idempotency_key_unique`, `product_provider_mappings_product_provider_unique`, `users_email_lower_trim_unique`), partial unique index (`payments_one_active_per_order_unique`), dan index sorting Phase 8.5 tersedia.
 - [ ] Nilai sequence (`pg_sequences` / `last_value`) konsisten dengan `MAX(id)` tabel terkait.
 - [ ] Extension `plpgsql` tersedia.
 
@@ -155,9 +157,9 @@ Setelah restore ke `<restore_db_name>` selesai, lakukan validasi tanpa mengubah 
 - [ ] Pembacaan model read-only berhasil tanpa memicu `INSERT`/`UPDATE`.
 
 ### C. TopUp Game Data Integrity (Read-Only `SELECT`)
-- [ ] Hitung jumlah baris pada `orders`, `payments`, `top_up_transactions`, `users`, dan `admin_audit_logs` serta bandingkan kewajarannya terhadap baseline sebelum insiden.
-- [ ] Pastikan relasi `orders → payments` dan `orders → top_up_transactions` tidak memiliki orphan foreign key.
-- [ ] Jangan memproses ulang webhook, payment, atau top-up pada database hasil restore verifikasi.
+- [ ] Hitung jumlah baris pada `orders`, `payments`, `top_up_transactions`, `users`, `products`, `product_provider_mappings`, `admin_audit_logs`, `payment_webhook_logs`, dan `top_up_callback_logs` serta bandingkan kewajarannya terhadap baseline sebelum insiden.
+- [ ] Pastikan relasi `orders → payments`, `orders → top_up_transactions`, `products → product_provider_mappings`, `users → admin_audit_logs`, serta pivot taxonomy (`game_platform`, `game_genre`, `game_tag`) tidak memiliki orphan foreign key.
+- [ ] Jangan memproses ulang webhook, callback, payment, atau top-up pada database hasil restore verifikasi.
 
 ---
 
@@ -203,5 +205,7 @@ Setelah restore ke `<restore_db_name>` selesai, lakukan validasi tanpa mengubah 
 
 ## 12. Limitations and Outstanding Requirements
 
-- Backup, retensi, dan alerting **belum diotomasi** pada fase ini (dokumentasi prosedur saja).
+- Backup, retensi, dan alerting **belum diotomasi** pada fase ini (dokumentasi prosedur saja; `automated backup` belum aktif).
+- **PostgreSQL restore drill belum dijalankan/diverifikasi** pada environment PostgreSQL terpisah.
+- Status kesiapan portfolio proyek tetap **`READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`** (lihat [DEMO_RUNBOOK.md](DEMO_RUNBOOK.md) dan [erd.md](erd.md)).
 - Logical backup (`pg_dump`) tidak menggantikan Point-in-Time Recovery (WAL archiving) apabila di masa depan dibutuhkan RPO mendekati nol.
