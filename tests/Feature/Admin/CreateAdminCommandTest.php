@@ -8,14 +8,65 @@ function forceAppEnv(string $env): void
     app()->detectEnvironment(static fn (): string => $env);
 }
 
-it('menolak menjalankan app:create-admin pada environment non-local', function () {
-    forceAppEnv('production');
+it('menolak menjalankan app:create-admin pada environment production dan environment lain di luar local/staging', function () {
+    foreach (['production', 'testing'] as $env) {
+        forceAppEnv($env);
 
-    $this->artisan('app:create-admin')
-        ->expectsOutput('Perintah ini hanya diizinkan pada environment local.')
-        ->assertExitCode(1);
+        $this->artisan('app:create-admin')
+            ->expectsOutput('Perintah ini hanya diizinkan pada environment local atau staging.')
+            ->assertExitCode(1);
+    }
 
     expect(User::count())->toBe(0);
+});
+
+it('berhasil membuat akun admin pada environment staging secara aman dan menolak promosi customer', function () {
+    forceAppEnv('staging');
+
+    $plainPassword = 'StagingAdminSecret123!';
+
+    $this->artisan('app:create-admin')
+        ->expectsQuestion('Nama admin', 'Staging Admin')
+        ->expectsQuestion('Email admin', '  StagingAdmin@Example.com ')
+        ->expectsQuestion('Password admin', $plainPassword)
+        ->expectsQuestion('Konfirmasi password admin', $plainPassword)
+        ->doesntExpectOutputToContain($plainPassword)
+        ->expectsOutputToContain('Akun admin berhasil dibuat untuk stagingadmin@example.com')
+        ->assertExitCode(0);
+
+    $admin = User::where('email', 'stagingadmin@example.com')->first();
+    expect($admin)->not->toBeNull()
+        ->and($admin->role)->toBe('admin')
+        ->and($admin->email_verified_at)->not->toBeNull()
+        ->and($admin->password)->not->toBe($plainPassword)
+        ->and(Hash::check($plainPassword, $admin->password))->toBeTrue();
+
+    // Idempotent for existing admin on staging
+    $this->artisan('app:create-admin')
+        ->expectsQuestion('Nama admin', 'Staging Admin 2')
+        ->expectsQuestion('Email admin', 'STAGINGADMIN@example.com')
+        ->expectsQuestion('Password admin', $plainPassword)
+        ->expectsQuestion('Konfirmasi password admin', $plainPassword)
+        ->expectsOutput('Akun admin dengan email stagingadmin@example.com sudah tersedia.')
+        ->assertExitCode(0);
+
+    expect(User::where('email', 'stagingadmin@example.com')->count())->toBe(1);
+
+    // Must never promote an existing customer on staging
+    $customer = User::factory()->create([
+        'email' => 'staging.customer@example.com',
+        'role' => 'customer',
+    ]);
+
+    $this->artisan('app:create-admin')
+        ->expectsQuestion('Nama admin', 'Attempted Promote')
+        ->expectsQuestion('Email admin', 'staging.customer@example.com')
+        ->expectsQuestion('Password admin', $plainPassword)
+        ->expectsQuestion('Konfirmasi password admin', $plainPassword)
+        ->expectsOutput('Email staging.customer@example.com sudah terdaftar sebagai customer. Proses dibatalkan.')
+        ->assertExitCode(1);
+
+    expect($customer->fresh()->role)->toBe('customer');
 });
 
 it('berhasil membuat akun admin dengan password ter-hash dan tanpa menampilkan password', function () {

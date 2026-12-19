@@ -31,6 +31,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        $this->configureHttpsUrlScheme();
+
         ResetPassword::createUrlUsing(function ($user, string $token) {
             return config('app.frontend_url').'/reset-password?token='.$token.'&email='.urlencode($user->email);
         });
@@ -66,6 +68,15 @@ class AppServiceProvider extends ServiceProvider
         });
 
         $this->configureRateLimiting();
+    }
+
+    private function configureHttpsUrlScheme(): void
+    {
+        $appUrl = trim((string) config('app.url', ''));
+
+        if (strtolower((string) parse_url($appUrl, PHP_URL_SCHEME)) === 'https') {
+            URL::forceScheme('https');
+        }
     }
 
     private function configureRateLimiting(): void

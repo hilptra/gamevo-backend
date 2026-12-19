@@ -109,4 +109,22 @@ return [
         'table' => 'failed_jobs',
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Cron Queue Worker Configuration
+    |--------------------------------------------------------------------------
+    |
+    | Opt-in scheduled worker strategy for shared hosting environments without
+    | continuous Supervisor/systemd processes. Disabled by default so local
+    | development and dedicated daemon workers are unaffected.
+    |
+    */
+
+    'cron' => [
+        'enabled' => filter_var(env('QUEUE_CRON_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'timeout' => (int) env('QUEUE_CRON_TIMEOUT', 50),
+        'max_time' => (int) env('QUEUE_CRON_MAX_TIME', 50),
+        'overlap_expires_minutes' => (int) env('QUEUE_CRON_OVERLAP_MINUTES', 5),
+    ],
+
 ];

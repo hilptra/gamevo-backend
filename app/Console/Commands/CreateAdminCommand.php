@@ -11,6 +11,8 @@ use Illuminate\Validation\Rules\Password;
 
 class CreateAdminCommand extends Command
 {
+    private const ALLOWED_ENVIRONMENTS = ['local', 'staging'];
+
     /**
      * The name and signature of the console command.
      *
@@ -23,12 +25,12 @@ class CreateAdminCommand extends Command
      *
      * @var string
      */
-    protected $description = 'Membuat akun admin pertama secara interaktif pada environment local';
+    protected $description = 'Membuat akun admin pertama secara interaktif pada environment local atau staging';
 
     public function handle(): int
     {
-        if (! $this->laravel->environment('local')) {
-            $this->error('Perintah ini hanya diizinkan pada environment local.');
+        if (! $this->laravel->environment(self::ALLOWED_ENVIRONMENTS)) {
+            $this->error('Perintah ini hanya diizinkan pada environment local atau staging.');
 
             return self::FAILURE;
         }
