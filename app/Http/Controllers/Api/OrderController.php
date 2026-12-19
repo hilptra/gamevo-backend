@@ -21,6 +21,8 @@ class OrderController extends Controller
 
     private const DEFAULT_PER_PAGE = 15;
 
+    private const PAYMENT_LIFECYCLE_RELATION = 'payments:id,order_id,attempt_number,status,provider_status,snap_token,snap_requested_at,midtrans_transaction_id,payment_method';
+
     public function __construct(
         private readonly OrderService $orderService
     ) {}
@@ -52,7 +54,7 @@ class OrderController extends Controller
             expectedGameId: isset($validated['game_id']) ? (int) $validated['game_id'] : null,
         );
 
-        $order->loadMissing(['payment', 'topUpTransaction', 'product.game']);
+        $order->loadMissing([self::PAYMENT_LIFECYCLE_RELATION, 'topUpTransaction', 'product.game']);
 
         return response()->json([
             'data' => new OrderResource($order),
@@ -73,7 +75,7 @@ class OrderController extends Controller
 
         $orders = $request->user()
             ->orders()
-            ->with(['payment', 'topUpTransaction', 'product.game'])
+            ->with([self::PAYMENT_LIFECYCLE_RELATION, 'topUpTransaction', 'product.game'])
             ->latest()
             ->paginate($perPage);
 
@@ -84,7 +86,7 @@ class OrderController extends Controller
     {
         Gate::authorize('view', $order);
 
-        $order->loadMissing(['payment', 'topUpTransaction', 'product.game']);
+        $order->loadMissing([self::PAYMENT_LIFECYCLE_RELATION, 'topUpTransaction', 'product.game']);
 
         return response()->json([
             'data' => new OrderResource($order),
@@ -104,7 +106,7 @@ class OrderController extends Controller
         }
 
         $cancelledOrder = $result['order'];
-        $cancelledOrder->loadMissing(['payment', 'topUpTransaction', 'product.game']);
+        $cancelledOrder->loadMissing([self::PAYMENT_LIFECYCLE_RELATION, 'topUpTransaction', 'product.game']);
 
         return response()->json([
             'data' => new OrderResource($cancelledOrder),

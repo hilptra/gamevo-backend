@@ -8,6 +8,7 @@ use App\Models\TopUpTransaction;
 use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Support\Collection;
 
 class OrderResource extends JsonResource
 {
@@ -18,7 +19,26 @@ class OrderResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
-        $payment = $this->payment;
+        /** @var Collection<int, Payment> $payments */
+        $payments = $this->relationLoaded('payments')
+            ? $this->payments
+            : $this->payments()->select([
+                'id',
+                'order_id',
+                'attempt_number',
+                'status',
+                'provider_status',
+                'snap_token',
+                'snap_requested_at',
+                'midtrans_transaction_id',
+                'payment_method',
+            ])->get();
+
+        /** @var Payment|null $payment */
+        $payment = $this->relationLoaded('payment')
+            ? $this->payment
+            : $payments->sortByDesc('attempt_number')->first();
+
         $topUpTransaction = $this->topUpTransaction;
         $game = $this->product?->game;
 
@@ -35,11 +55,15 @@ class OrderResource extends JsonResource
             || (bool) ($topUpTransaction->response_payload['is_simulated'] ?? false)
         );
 
-        $hasLateSettlement = in_array($this->status, ['cancelled', 'expired'], true)
-            && (
-                $paymentStatus === PaymentStatus::PAID->value
-                || ($payment !== null && $payment->hasLateSettlementReconciliationRequired())
-            );
+        $anyAttemptHasLateSettlementMarker = $payments->contains(
+            fn (Payment $attempt): bool => $attempt->hasLateSettlementReconciliationRequired()
+        );
+        $anyAttemptIsPaid = $payments->contains(
+            fn (Payment $attempt): bool => $attempt->status === PaymentStatus::PAID
+        );
+
+        $hasLateSettlement = $anyAttemptHasLateSettlementMarker
+            || (in_array($this->status, ['cancelled', 'expired'], true) && ($paymentStatus === PaymentStatus::PAID->value || $anyAttemptIsPaid));
 
         return [
             'id' => $this->id,
@@ -60,12 +84,15 @@ class OrderResource extends JsonResource
             'expires_at' => $this->expires_at?->toIso8601String(),
             'cancelled_at' => $this->cancelled_at?->toIso8601String(),
             'cancellation_reason' => $this->cancellation_reason,
-            'can_cancel' => $this->resolveCanCancel($payment, $topUpTransaction),
+            'can_cancel' => $this->resolveCanCancel($payments, $topUpTransaction),
             'created_at' => $this->created_at,
         ];
     }
 
-    private function resolveCanCancel(?Payment $payment, ?TopUpTransaction $topUpTransaction): bool
+    /**
+     * @param  Collection<int, Payment>  $payments
+     */
+    private function resolveCanCancel(Collection $payments, ?TopUpTransaction $topUpTransaction): bool
     {
         if ($this->status !== 'pending') {
             return false;
@@ -79,8 +106,10 @@ class OrderResource extends JsonResource
             return false;
         }
 
-        if ($payment !== null && $payment->blocksOrderCancellation()) {
-            return false;
+        foreach ($payments as $attempt) {
+            if ($attempt->blocksOrderCancellation()) {
+                return false;
+            }
         }
 
         return true;
@@ -106,6 +135,10 @@ class OrderResource extends JsonResource
 
         if ($hasLateSettlement && $this->status === 'expired') {
             return 'Penyedia pembayaran melaporkan pembayaran telah diterima setelah batas waktu pesanan berakhir. Pesanan tetap berstatus kedaluwarsa sambil menunggu peninjauan atau rekonsiliasi manual, dan pengiriman top-up belum dikonfirmasi atau dijalankan otomatis. Jangan mengulang pembayaran atau membuat pesanan duplikat hingga peninjauan selesai; silakan hubungi tim dukungan dengan menyertakan nomor pesanan Anda.';
+        }
+
+        if ($hasLateSettlement && $this->status === 'failed') {
+            return 'Penyedia pembayaran melaporkan pembayaran telah diterima setelah percobaan pembayaran dinyatakan gagal. Pesanan tetap berstatus gagal sambil menunggu peninjauan atau rekonsiliasi manual, dan pengiriman top-up belum dikonfirmasi atau dijalankan otomatis. Jangan melakukan pembayaran ulang atau membuat pesanan duplikat hingga peninjauan selesai; silakan hubungi tim dukungan dengan menyertakan nomor pesanan Anda.';
         }
 
         if ($this->status === 'cancelled') {

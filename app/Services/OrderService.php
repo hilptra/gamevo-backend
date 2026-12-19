@@ -83,7 +83,12 @@ class OrderService
                         ]);
                     }
 
-                    $expiryMinutes = max(1, (int) config('orders.payment_expiry_minutes', 15));
+                    $minSnapMinutes = max(5, (int) config('orders.snap_min_duration_minutes', 5));
+                    $configuredExpiry = config('orders.payment_expiry_minutes', 15);
+                    $expiryMinutes = max(
+                        $minSnapMinutes,
+                        is_numeric($configuredExpiry) && (int) $configuredExpiry > 0 ? (int) $configuredExpiry : 15
+                    );
 
                     return Order::create([
                         'order_number' => $this->generateOrderNumber(),

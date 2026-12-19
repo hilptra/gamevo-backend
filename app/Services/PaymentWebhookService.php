@@ -366,7 +366,7 @@ class PaymentWebhookService
             if (! $payment->status->canTransitionTo($targetStatus)) {
                 $isLateSettlement = $targetStatus === PaymentStatus::PAID && $payment->status->isTerminal();
 
-                if ($isLateSettlement && in_array($payment->status, [PaymentStatus::CANCELLED, PaymentStatus::EXPIRED], true)) {
+                if ($isLateSettlement && in_array($payment->status, [PaymentStatus::CANCELLED, PaymentStatus::EXPIRED, PaymentStatus::FAILED], true)) {
                     $updates = [];
 
                     if ($payment->provider_status !== Payment::PROVIDER_STATUS_LATE_SETTLEMENT) {
@@ -386,7 +386,7 @@ class PaymentWebhookService
                         $payment = $payment->fresh();
                     }
 
-                    Log::warning('Late settlement reported on terminal cancelled/expired payment; persisted manual reconciliation marker', [
+                    Log::warning('Late settlement reported on terminal cancelled/expired/failed payment; persisted manual reconciliation marker', [
                         'order_id' => $order->id,
                         'payment_id' => $payment->id,
                         'midtrans_order_id' => $payment->midtrans_order_id,
@@ -464,7 +464,15 @@ class PaymentWebhookService
                     $reason = 'Payment tercatat paid, tetapi order sudah berstatus non-pending dan membutuhkan penanganan manual.';
                 }
             } elseif ($targetStatus === PaymentStatus::EXPIRED && $order->status === 'pending') {
-                $order->update(['status' => 'expired']);
+                if ($order->isExpired()) {
+                    $order->update([
+                        'status' => 'expired',
+                        'cancelled_at' => $order->cancelled_at ?? now(),
+                        'cancellation_reason' => $order->cancellation_reason ?? Order::CANCELLATION_REASON_PAYMENT_EXPIRED,
+                    ]);
+                } elseif ($order->expires_at === null) {
+                    $order->update(['status' => 'expired']);
+                }
             } elseif (in_array($targetStatus, [PaymentStatus::FAILED, PaymentStatus::CANCELLED], true) && $order->status === 'pending') {
                 $order->update(['status' => 'failed']);
             } elseif ($targetStatus === PaymentStatus::REFUNDED) {

@@ -1060,6 +1060,10 @@ it('Phase 10.8.4 durable late settlement terlihat di admin dashboard, filter ord
     'expired webhook' => ['expired', PaymentStatus::EXPIRED, 'webhook'],
     'cancelled reconciliation' => ['cancelled', PaymentStatus::CANCELLED, 'reconciliation'],
     'expired reconciliation' => ['expired', PaymentStatus::EXPIRED, 'reconciliation'],
+    'failed payment on cancelled order webhook' => ['cancelled', PaymentStatus::FAILED, 'webhook'],
+    'failed payment on cancelled order reconciliation' => ['cancelled', PaymentStatus::FAILED, 'reconciliation'],
+    'failed payment on failed order webhook' => ['failed', PaymentStatus::FAILED, 'webhook'],
+    'failed payment on failed order reconciliation' => ['failed', PaymentStatus::FAILED, 'reconciliation'],
 ]);
 
 it('MEDIUM-1 menampilkan pesan rekonsiliasi akurat untuk order cancelled atau expired dengan payment paid', function () {
@@ -1358,4 +1362,493 @@ it('Phase 10.8.5 reuse buffer diukur ketat terhadap snap_session_expires_at buka
         ->postJson('/api/payments', ['order_id' => $order->id])
         ->assertStatus(200)
         ->assertJsonPath('data.snap_token', 'near-session-expiry-token');
+});
+
+it('Phase 10.9.2 F-03 tidak menimpa status REFUNDED dengan marker late settlement dan tidak false-positive pada order failed paid+topup gagal', function () {
+    Queue::fake();
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(30000);
+
+    // 1. REFUNDED payment receiving settlement webhook must remain REFUNDED without late_settlement_requires_review
+    $refundedOrder = makePhase108Order($user, $product, [
+        'status' => 'cancelled',
+        'cancelled_at' => now()->subMinutes(10),
+        'cancellation_reason' => Order::CANCELLATION_REASON_CUSTOMER_CANCELLED,
+    ]);
+    $refundedPayment = Payment::create([
+        'order_id' => $refundedOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $refundedOrder->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::REFUNDED,
+        'provider_status' => 'refund',
+    ]);
+
+    $log = PaymentWebhookLog::create([
+        'midtrans_order_id' => $refundedOrder->order_number,
+        'transaction_status' => 'settlement',
+        'signature_key' => str_repeat('r', 64),
+        'payload' => ['order_id' => $refundedOrder->order_number],
+        'processed' => false,
+    ]);
+
+    $outcome = app(PaymentWebhookService::class)->process([
+        'order_id' => $refundedOrder->order_number,
+        'status_code' => '200',
+        'gross_amount' => '30000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'settlement',
+        'transaction_id' => 'mid-refunded-ignored',
+        'payment_type' => 'qris',
+    ], $log);
+
+    expect($outcome)->toBe('late_settlement_requires_review')
+        ->and($refundedPayment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($refundedPayment->fresh()->provider_status)->toBe('refund');
+
+    // 2. Normal failed order with PAID payment + failed top-up must NOT set late_settlement_detected=true
+    $paidFailedOrder = makePhase108Order($user, $product, [
+        'status' => 'failed',
+    ]);
+    Payment::create([
+        'order_id' => $paidFailedOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $paidFailedOrder->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::PAID,
+        'provider_status' => 'settlement',
+        'paid_at' => now()->subMinute(),
+    ]);
+    TopUpTransaction::create([
+        'order_id' => $paidFailedOrder->id,
+        'provider' => 'mock',
+        'idempotency_key' => 'idem-f03-normal-fail',
+        'status' => 'failed',
+        'attempt_count' => 1,
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$paidFailedOrder->id}")
+        ->assertOk()
+        ->assertJsonPath('data.status', 'failed')
+        ->assertJsonPath('data.payment_status', 'paid')
+        ->assertJsonPath('data.top_up_status', 'failed')
+        ->assertJsonPath('data.late_settlement_detected', false)
+        ->assertJsonPath('data.can_cancel', false);
+
+    Queue::assertNothingPushed();
+});
+
+it('Phase 10.9.2 F-04 OrderResource mengevaluasi seluruh payment attempts tanpa N+1 query', function () {
+    $user = User::factory()->create();
+    $product = makePhase108Product(25000);
+
+    // Case 1: pending order, Attempt #1 EXPIRED + late_settlement_requires_review, Attempt #2 FAILED gateway_error
+    $case1 = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => now()->addMinutes(10),
+    ]);
+    Payment::create([
+        'order_id' => $case1->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => "{$case1->order_number}-1",
+        'amount' => 25000,
+        'status' => PaymentStatus::EXPIRED,
+        'provider_status' => Payment::PROVIDER_STATUS_LATE_SETTLEMENT,
+    ]);
+    Payment::create([
+        'order_id' => $case1->id,
+        'attempt_number' => 2,
+        'midtrans_order_id' => "{$case1->order_number}-2",
+        'amount' => 25000,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'gateway_error',
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$case1->id}")
+        ->assertOk()
+        ->assertJsonPath('data.can_cancel', false)
+        ->assertJsonPath('data.late_settlement_detected', true);
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/orders/{$case1->id}/cancel")
+        ->assertStatus(409);
+
+    // Case 2: pending order, Attempt #1 REFUNDED, Attempt #2 FAILED gateway_error
+    $case2 = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => now()->addMinutes(10),
+    ]);
+    Payment::create([
+        'order_id' => $case2->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => "{$case2->order_number}-1",
+        'amount' => 25000,
+        'status' => PaymentStatus::REFUNDED,
+        'provider_status' => 'refund',
+    ]);
+    Payment::create([
+        'order_id' => $case2->id,
+        'attempt_number' => 2,
+        'midtrans_order_id' => "{$case2->order_number}-2",
+        'amount' => 25000,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'gateway_error',
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$case2->id}")
+        ->assertOk()
+        ->assertJsonPath('data.can_cancel', false);
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/orders/{$case2->id}/cancel")
+        ->assertStatus(409);
+
+    // Case 3: cancelled order, Attempt #1 CANCELLED + late_settlement_requires_review, Attempt #2 FAILED gateway_error
+    $case3 = makePhase108Order($user, $product, [
+        'status' => 'cancelled',
+        'cancelled_at' => now()->subMinute(),
+        'cancellation_reason' => Order::CANCELLATION_REASON_CUSTOMER_CANCELLED,
+    ]);
+    Payment::create([
+        'order_id' => $case3->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => "{$case3->order_number}-1",
+        'amount' => 25000,
+        'status' => PaymentStatus::CANCELLED,
+        'provider_status' => Payment::PROVIDER_STATUS_LATE_SETTLEMENT,
+    ]);
+    Payment::create([
+        'order_id' => $case3->id,
+        'attempt_number' => 2,
+        'midtrans_order_id' => "{$case3->order_number}-2",
+        'amount' => 25000,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'gateway_error',
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$case3->id}")
+        ->assertOk()
+        ->assertJsonPath('data.can_cancel', false)
+        ->assertJsonPath('data.late_settlement_detected', true);
+
+    // Case 4: pending order, all attempts FAILED gateway_error without token/tx/method -> cancellable
+    $case4 = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => now()->addMinutes(10),
+    ]);
+    Payment::create([
+        'order_id' => $case4->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => "{$case4->order_number}-1",
+        'amount' => 25000,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'gateway_error',
+    ]);
+    Payment::create([
+        'order_id' => $case4->id,
+        'attempt_number' => 2,
+        'midtrans_order_id' => "{$case4->order_number}-2",
+        'amount' => 25000,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'gateway_error',
+    ]);
+
+    // Check list endpoint N+1 query count and accurate multi-attempt flags across all 4 orders
+    DB::flushQueryLog();
+    DB::enableQueryLog();
+
+    $listRes = $this->actingAs($user, 'sanctum')
+        ->getJson('/api/orders')
+        ->assertOk();
+
+    $queryCount = count(DB::getQueryLog());
+    DB::disableQueryLog();
+
+    expect($queryCount)->toBeLessThanOrEqual(8);
+
+    $byId = collect($listRes->json('data'))->keyBy('id');
+    expect($byId[$case1->id]['can_cancel'])->toBeFalse()
+        ->and($byId[$case1->id]['late_settlement_detected'])->toBeTrue()
+        ->and($byId[$case2->id]['can_cancel'])->toBeFalse()
+        ->and($byId[$case3->id]['can_cancel'])->toBeFalse()
+        ->and($byId[$case3->id]['late_settlement_detected'])->toBeTrue()
+        ->and($byId[$case4->id]['can_cancel'])->toBeTrue()
+        ->and($byId[$case4->id]['late_settlement_detected'])->toBeFalse();
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/orders/{$case4->id}/cancel")
+        ->assertOk()
+        ->assertJsonPath('data.status', 'cancelled');
+});
+
+it('Phase 10.9.2 F-06 webhook expire menyelaraskan cancelled_at dan menjaga order tetap pending sebelum expires_at', function () {
+    Queue::fake();
+    $now = Carbon::parse('2026-12-18 17:00:00', config('app.timezone'));
+    Carbon::setTestNow($now);
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(30000);
+
+    // 1. Order already past expires_at -> payment EXPIRED, order expired with cancelled_at + payment_expired
+    $expiredOrder = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => $now->copy()->subMinute(),
+    ]);
+    $expiredPayment = Payment::create([
+        'order_id' => $expiredOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $expiredOrder->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::PENDING,
+    ]);
+
+    $log1 = PaymentWebhookLog::create([
+        'midtrans_order_id' => $expiredOrder->order_number,
+        'transaction_status' => 'expire',
+        'signature_key' => str_repeat('e', 64),
+        'payload' => ['order_id' => $expiredOrder->order_number],
+        'processed' => false,
+    ]);
+    app(PaymentWebhookService::class)->process([
+        'order_id' => $expiredOrder->order_number,
+        'status_code' => '200',
+        'gross_amount' => '30000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'expire',
+        'transaction_id' => 'mid-exp-after-deadline',
+        'payment_type' => 'bank_transfer',
+    ], $log1);
+
+    $freshExpiredOrder = $expiredOrder->fresh();
+    expect($expiredPayment->fresh()->status)->toBe(PaymentStatus::EXPIRED)
+        ->and($freshExpiredOrder->status)->toBe('expired')
+        ->and($freshExpiredOrder->cancelled_at)->not->toBeNull()
+        ->and($freshExpiredOrder->cancellation_reason)->toBe(Order::CANCELLATION_REASON_PAYMENT_EXPIRED);
+
+    // 2. Order BEFORE expires_at -> payment EXPIRED, order stays pending and retryable
+    $activeOrder = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => $now->copy()->addMinutes(10),
+    ]);
+    $activePayment = Payment::create([
+        'order_id' => $activeOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $activeOrder->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::PENDING,
+    ]);
+
+    $log2 = PaymentWebhookLog::create([
+        'midtrans_order_id' => $activeOrder->order_number,
+        'transaction_status' => 'expire',
+        'signature_key' => str_repeat('f', 64),
+        'payload' => ['order_id' => $activeOrder->order_number],
+        'processed' => false,
+    ]);
+    app(PaymentWebhookService::class)->process([
+        'order_id' => $activeOrder->order_number,
+        'status_code' => '200',
+        'gross_amount' => '30000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'expire',
+        'transaction_id' => 'mid-exp-before-deadline',
+        'payment_type' => 'bank_transfer',
+    ], $log2);
+
+    $freshActiveOrder = $activeOrder->fresh();
+    expect($activePayment->fresh()->status)->toBe(PaymentStatus::EXPIRED)
+        ->and($freshActiveOrder->status)->toBe('pending')
+        ->and($freshActiveOrder->cancelled_at)->toBeNull()
+        ->and($freshActiveOrder->cancellation_reason)->toBeNull();
+
+    // Customer can still start Attempt #2 before order deadline
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($activeOrder) {
+        $mock->shouldReceive('getSnapToken')
+            ->once()
+            ->withArgs(fn (array $params): bool => $params['transaction_details']['order_id'] === "{$activeOrder->order_number}-2")
+            ->andReturn('snap-retry-after-early-expire');
+    });
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $activeOrder->id])
+        ->assertStatus(201)
+        ->assertJsonPath('data.snap_token', 'snap-retry-after-early-expire')
+        ->assertJsonPath('data.payment.attempt_number', 2);
+
+    // 3. Existing cancelled_at / cancellation_reason is preserved if already annotated
+    $existingCancelledAt = $now->copy()->subMinutes(5);
+    $annotatedOrder = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => $now->copy()->subMinute(),
+        'cancelled_at' => $existingCancelledAt,
+        'cancellation_reason' => 'custom_reason_keep',
+    ]);
+    Payment::create([
+        'order_id' => $annotatedOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $annotatedOrder->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::PENDING,
+    ]);
+
+    $log3 = PaymentWebhookLog::create([
+        'midtrans_order_id' => $annotatedOrder->order_number,
+        'transaction_status' => 'expire',
+        'signature_key' => str_repeat('g', 64),
+        'payload' => ['order_id' => $annotatedOrder->order_number],
+        'processed' => false,
+    ]);
+    app(PaymentWebhookService::class)->process([
+        'order_id' => $annotatedOrder->order_number,
+        'status_code' => '200',
+        'gross_amount' => '30000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'expire',
+        'transaction_id' => 'mid-exp-preserve',
+        'payment_type' => 'bank_transfer',
+    ], $log3);
+
+    $freshAnnotated = $annotatedOrder->fresh();
+    expect($freshAnnotated->status)->toBe('expired')
+        ->and($freshAnnotated->cancelled_at->equalTo($existingCancelledAt))->toBeTrue()
+        ->and($freshAnnotated->cancellation_reason)->toBe('custom_reason_keep');
+
+    Queue::assertNothingPushed();
+});
+
+it('Phase 10.9.2 F-07 config/orders.php dan OrderService menjaga payment_expiry_minutes minimal sebesar snap_min_duration_minutes', function () {
+    $originalExpiry = getenv('ORDER_PAYMENT_EXPIRY_MINUTES');
+    $originalSnapMin = getenv('ORDER_SNAP_MIN_DURATION_MINUTES');
+
+    $loadOrdersConfig = static function (string|false $expiry, string|false $snapMin): array {
+        if ($expiry === false) {
+            putenv('ORDER_PAYMENT_EXPIRY_MINUTES');
+            unset($_ENV['ORDER_PAYMENT_EXPIRY_MINUTES'], $_SERVER['ORDER_PAYMENT_EXPIRY_MINUTES']);
+        } else {
+            putenv("ORDER_PAYMENT_EXPIRY_MINUTES={$expiry}");
+            $_ENV['ORDER_PAYMENT_EXPIRY_MINUTES'] = $expiry;
+            $_SERVER['ORDER_PAYMENT_EXPIRY_MINUTES'] = $expiry;
+        }
+
+        if ($snapMin === false) {
+            putenv('ORDER_SNAP_MIN_DURATION_MINUTES');
+            unset($_ENV['ORDER_SNAP_MIN_DURATION_MINUTES'], $_SERVER['ORDER_SNAP_MIN_DURATION_MINUTES']);
+        } else {
+            putenv("ORDER_SNAP_MIN_DURATION_MINUTES={$snapMin}");
+            $_ENV['ORDER_SNAP_MIN_DURATION_MINUTES'] = $snapMin;
+            $_SERVER['ORDER_SNAP_MIN_DURATION_MINUTES'] = $snapMin;
+        }
+
+        return require config_path('orders.php');
+    };
+
+    try {
+        expect($loadOrdersConfig('15', '5')['payment_expiry_minutes'])->toBe(15);
+        expect($loadOrdersConfig('2', '5')['payment_expiry_minutes'])->toBe(5);
+        expect($loadOrdersConfig('4', '8')['payment_expiry_minutes'])->toBe(8);
+        expect($loadOrdersConfig('', '5')['payment_expiry_minutes'])->toBe(15);
+        expect($loadOrdersConfig('invalid', '5')['payment_expiry_minutes'])->toBe(15);
+        expect($loadOrdersConfig('0', '5')['payment_expiry_minutes'])->toBe(15);
+        expect($loadOrdersConfig('-10', '5')['payment_expiry_minutes'])->toBe(15);
+        expect($loadOrdersConfig('2', 'invalid')['snap_min_duration_minutes'])->toBe(5);
+    } finally {
+        $loadOrdersConfig($originalExpiry, $originalSnapMin);
+    }
+
+    // Runtime config override below snap minimum is also clamped inside OrderService::createOrder()
+    $now = Carbon::parse('2026-12-18 18:00:00', config('app.timezone'));
+    Carbon::setTestNow($now);
+    config([
+        'orders.payment_expiry_minutes' => 2,
+        'orders.snap_min_duration_minutes' => 5,
+    ]);
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(25000);
+    $order = app(OrderService::class)->createOrder($user, $product, '123456', null, $product->game_id);
+
+    expect((int) round($now->diffInMinutes($order->expires_at, false)))->toBeGreaterThanOrEqual(5);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldReceive('getSnapToken')
+            ->once()
+            ->andReturn('snap-token-after-f07-clamp');
+    });
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $order->id])
+        ->assertStatus(201)
+        ->assertJsonPath('data.snap_token', 'snap-token-after-f07-clamp');
+});
+
+it('Phase 10.9.2.1 F-06 webhook expire pada order legacy expires_at null mempertahankan perilaku legacy tanpa menutup permanen atau mengisi cancellation_reason', function () {
+    Queue::fake();
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(30000);
+
+    $legacyOrder = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => null,
+        'cancelled_at' => null,
+        'cancellation_reason' => null,
+    ]);
+    $legacyPayment = Payment::create([
+        'order_id' => $legacyOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $legacyOrder->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::PENDING,
+    ]);
+
+    $log = PaymentWebhookLog::create([
+        'midtrans_order_id' => $legacyOrder->order_number,
+        'transaction_status' => 'expire',
+        'signature_key' => str_repeat('h', 64),
+        'payload' => ['order_id' => $legacyOrder->order_number],
+        'processed' => false,
+    ]);
+
+    app(PaymentWebhookService::class)->process([
+        'order_id' => $legacyOrder->order_number,
+        'status_code' => '200',
+        'gross_amount' => '30000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'expire',
+        'transaction_id' => 'mid-exp-legacy-null-deadline',
+        'payment_type' => 'bank_transfer',
+    ], $log);
+
+    $freshOrder = $legacyOrder->fresh();
+    expect($legacyPayment->fresh()->status)->toBe(PaymentStatus::EXPIRED)
+        ->and($freshOrder->status)->toBe('expired')
+        ->and($freshOrder->expires_at)->toBeNull()
+        ->and($freshOrder->cancelled_at)->toBeNull()
+        ->and($freshOrder->cancellation_reason)->toBeNull();
+
+    // Legacy order remains retryable because cancellation_reason is not stamped as payment_expired
+    $this->mock(MidtransSnapClient::class, function ($mock) use ($legacyOrder) {
+        $mock->shouldReceive('getSnapToken')
+            ->once()
+            ->withArgs(fn (array $params): bool => $params['transaction_details']['order_id'] === "{$legacyOrder->order_number}-2")
+            ->andReturn('snap-token-legacy-retry');
+    });
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $legacyOrder->id])
+        ->assertStatus(201)
+        ->assertJsonPath('data.snap_token', 'snap-token-legacy-retry')
+        ->assertJsonPath('data.payment.attempt_number', 2)
+        ->assertJsonPath('data.payment.midtrans_order_id', "{$legacyOrder->order_number}-2");
+
+    expect($legacyOrder->fresh()->status)->toBe('pending')
+        ->and($legacyOrder->fresh()->cancelled_at)->toBeNull()
+        ->and($legacyOrder->fresh()->cancellation_reason)->toBeNull();
+
+    Queue::assertNothingPushed();
 });
