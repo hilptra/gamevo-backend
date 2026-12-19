@@ -4,6 +4,7 @@ namespace App\Services\Admin;
 
 use App\Enums\PaymentStatus;
 use App\Models\Order;
+use App\Models\Payment;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Pagination\LengthAwarePaginator;
@@ -26,6 +27,7 @@ class AdminOrderService
         'success',
         'failed',
         'expired',
+        'cancelled',
     ];
 
     /**
@@ -168,6 +170,7 @@ class AdminOrderService
 
         $paymentNeedsRecon = static function (Builder $paymentQuery) use ($staleCutoff): void {
             $paymentQuery->where('status', PaymentStatus::CHALLENGED->value)
+                ->orWhere('provider_status', Payment::PROVIDER_STATUS_LATE_SETTLEMENT)
                 ->orWhere(function (Builder $uncertain): void {
                     $uncertain->where('status', PaymentStatus::PENDING->value)
                         ->where('provider_status', 'snap_uncertain');
@@ -178,6 +181,12 @@ class AdminOrderService
                         ->where('provider_status', 'requesting_snap')
                         ->whereNotNull('snap_requested_at')
                         ->where('snap_requested_at', '<=', $staleCutoff);
+                })
+                ->orWhere(function (Builder $latePaid): void {
+                    $latePaid->where('status', PaymentStatus::PAID->value)
+                        ->whereHas('order', function (Builder $orderQuery): void {
+                            $orderQuery->whereNotIn('status', ['paid', 'processing', 'success']);
+                        });
                 });
         };
 

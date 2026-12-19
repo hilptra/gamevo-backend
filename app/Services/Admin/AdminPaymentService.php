@@ -142,6 +142,7 @@ class AdminPaymentService
 
         $matchesRecon = static function (Builder $reconQuery) use ($staleCutoff): void {
             $reconQuery->where('payments.status', PaymentStatus::CHALLENGED->value)
+                ->orWhereRaw("COALESCE(payments.provider_status, '') = ?", [Payment::PROVIDER_STATUS_LATE_SETTLEMENT])
                 ->orWhere(function (Builder $uncertain): void {
                     $uncertain->where('payments.status', PaymentStatus::PENDING->value)
                         ->where('payments.provider_status', 'snap_uncertain');

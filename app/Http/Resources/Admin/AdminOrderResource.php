@@ -61,6 +61,9 @@ class AdminOrderResource extends JsonResource
                 ];
             }),
             'needs_reconciliation' => $this->computeNeedsReconciliation(),
+            'expires_at' => $this->expires_at?->toIso8601String(),
+            'cancelled_at' => $this->cancelled_at?->toIso8601String(),
+            'cancellation_reason' => $this->cancellation_reason,
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
         ];
@@ -106,7 +109,12 @@ class AdminOrderResource extends JsonResource
         }
 
         foreach ($paymentsToCheck as $payment) {
-            if ($payment->status === PaymentStatus::CHALLENGED || $payment->isSnapRequestUncertain()) {
+            if (
+                $payment->status === PaymentStatus::CHALLENGED
+                || $payment->isSnapRequestUncertain()
+                || $payment->hasLateSettlementReconciliationRequired()
+                || ($payment->status === PaymentStatus::PAID && ! in_array($this->status, ['paid', 'processing', 'success'], true))
+            ) {
                 return true;
             }
         }

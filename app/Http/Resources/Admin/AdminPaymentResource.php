@@ -96,6 +96,10 @@ class AdminPaymentResource extends JsonResource
             return 'challenged';
         }
 
+        if ($this->provider_status === Payment::PROVIDER_STATUS_LATE_SETTLEMENT) {
+            return 'late_settlement';
+        }
+
         if ($this->status === PaymentStatus::PENDING && $this->provider_status === 'snap_uncertain') {
             return 'snap_uncertain';
         }

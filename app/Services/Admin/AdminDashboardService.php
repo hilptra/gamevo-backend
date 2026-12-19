@@ -32,6 +32,7 @@ class AdminDashboardService
         'success',
         'failed',
         'expired',
+        'cancelled',
     ];
 
     /**
@@ -227,6 +228,7 @@ class AdminDashboardService
                         ->where('provider_status', 'snap_uncertain');
                 })
                     ->orWhere('status', PaymentStatus::CHALLENGED->value)
+                    ->orWhere('provider_status', Payment::PROVIDER_STATUS_LATE_SETTLEMENT)
                     ->orWhere(function ($lateSettlement): void {
                         $lateSettlement->where('status', PaymentStatus::PAID->value)
                             ->whereHas('order', function ($orderQuery): void {
@@ -610,6 +612,7 @@ class AdminDashboardService
                         ->where('provider_status', 'snap_uncertain');
                 })
                     ->orWhere('status', PaymentStatus::CHALLENGED->value)
+                    ->orWhere('provider_status', Payment::PROVIDER_STATUS_LATE_SETTLEMENT)
                     ->orWhere(function ($lateSettlement): void {
                         $lateSettlement->where('status', PaymentStatus::PAID->value)
                             ->whereHas('order', function ($orderQuery): void {

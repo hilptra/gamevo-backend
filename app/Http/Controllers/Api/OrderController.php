@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\OrderCancellationException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreOrderRequest;
 use App\Http\Requests\ValidateGameAccountRequest;
@@ -87,6 +88,29 @@ class OrderController extends Controller
 
         return response()->json([
             'data' => new OrderResource($order),
+        ]);
+    }
+
+    public function cancel(Request $request, Order $order): JsonResponse
+    {
+        Gate::authorize('cancel', $order);
+
+        try {
+            $result = $this->orderService->cancelOrder($order, $request->user());
+        } catch (OrderCancellationException $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+            ], 409);
+        }
+
+        $cancelledOrder = $result['order'];
+        $cancelledOrder->loadMissing(['payment', 'topUpTransaction', 'product.game']);
+
+        return response()->json([
+            'data' => new OrderResource($cancelledOrder),
+            'message' => $result['already_cancelled']
+                ? 'Pesanan ini sudah dibatalkan.'
+                : 'Pesanan berhasil dibatalkan.',
         ]);
     }
 }

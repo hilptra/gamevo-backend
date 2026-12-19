@@ -8,6 +8,7 @@ use App\Exceptions\PaymentInFlightException;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Services\Midtrans\MidtransSnapClient;
+use Carbon\CarbonInterface;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -41,6 +42,21 @@ class PaymentService
                     ]);
                 }
 
+                if ($lockedOrder->status === 'cancelled') {
+                    throw ValidationException::withMessages([
+                        'order_id' => ['Pesanan ini sudah dibatalkan dan tidak dapat dibayar.'],
+                    ]);
+                }
+
+                if (
+                    $lockedOrder->isExpired()
+                    || $lockedOrder->cancellation_reason === Order::CANCELLATION_REASON_PAYMENT_EXPIRED
+                ) {
+                    throw ValidationException::withMessages([
+                        'order_id' => ['Batas waktu pembayaran pesanan telah berakhir. Silakan buat pesanan baru.'],
+                    ]);
+                }
+
                 $lockedPayments = Payment::where('order_id', $lockedOrder->id)
                     ->orderBy('id')
                     ->lockForUpdate()
@@ -64,7 +80,30 @@ class PaymentService
                         ]);
                     }
 
+                    if (
+                        $lockedOrder->expires_at !== null
+                        && filled($activePayment->snap_token)
+                        && ! $activePayment->hasKnownExternalSnapExpiry()
+                    ) {
+                        return [
+                            'action' => 'in_flight',
+                            'message' => 'Masa berlaku sesi pembayaran sebelumnya tidak dapat dipastikan. Silakan periksa status pesanan Anda sebelum mencoba kembali.',
+                        ];
+                    }
+
                     if ($activePayment->hasValidSnapToken()) {
+                        if ($lockedOrder->expires_at !== null) {
+                            $reuseBufferSeconds = max(0, (int) config('orders.snap_reuse_buffer_seconds', 60));
+                            $remainingOrderSeconds = (int) floor(now()->diffInSeconds($lockedOrder->expires_at, false));
+                            $remainingSessionSeconds = (int) floor(now()->diffInSeconds($activePayment->snap_session_expires_at, false));
+
+                            if ($remainingOrderSeconds <= $reuseBufferSeconds || $remainingSessionSeconds <= $reuseBufferSeconds) {
+                                throw ValidationException::withMessages([
+                                    'order_id' => ['Sisa waktu pembayaran pesanan terlalu singkat untuk melanjutkan sesi pembayaran. Silakan periksa status pesanan atau buat pesanan baru.'],
+                                ]);
+                            }
+                        }
+
                         return [
                             'reused' => true,
                             'payment' => $activePayment,
@@ -111,6 +150,8 @@ class PaymentService
                     $lockedOrder->update(['status' => 'pending']);
                 }
 
+                $this->resolveSnapDurationMinutes($lockedOrder, now());
+
                 /** @var Payment|null $latestPayment */
                 $latestPayment = $lockedPayments
                     ->sortByDesc('attempt_number')
@@ -124,6 +165,7 @@ class PaymentService
                         'snap_requested_at' => now(),
                         'snap_token' => null,
                         'snap_expires_at' => null,
+                        'snap_session_expires_at' => null,
                     ]);
 
                     return [
@@ -177,7 +219,12 @@ class PaymentService
 
         /** @var Order $lockedOrder */
         $lockedOrder = $preparation['order'];
-        $params = $this->buildSnapParams($lockedOrder, $payment);
+        $snapRequestAnchor = now()->startOfSecond();
+        $externalDurationMinutes = $this->resolveSnapDurationMinutes($lockedOrder, $snapRequestAnchor);
+        $externalSessionExpiresAt = $externalDurationMinutes !== null
+            ? $snapRequestAnchor->copy()->addMinutes($externalDurationMinutes)
+            : null;
+        $params = $this->buildSnapParams($lockedOrder, $payment, $snapRequestAnchor, $externalDurationMinutes);
 
         try {
             // Execute external Midtrans HTTP request strictly outside any DB transaction.
@@ -215,7 +262,12 @@ class PaymentService
             throw new PaymentGatewayException('Gagal menghubungi gateway pembayaran. Silakan coba lagi.');
         }
 
-        $finalizedPayment = $this->finalizeSuccessfulSnapAttempt($lockedOrder->id, $payment->id, $snapToken);
+        $finalizedPayment = $this->finalizeSuccessfulSnapAttempt(
+            $lockedOrder->id,
+            $payment->id,
+            $snapToken,
+            $externalSessionExpiresAt
+        );
 
         return [
             'payment' => $finalizedPayment,
@@ -224,37 +276,112 @@ class PaymentService
         ];
     }
 
-    private function finalizeSuccessfulSnapAttempt(int $orderId, int $paymentId, string $snapToken): Payment
-    {
-        return DB::transaction(function () use ($orderId, $paymentId, $snapToken): Payment {
+    private function finalizeSuccessfulSnapAttempt(
+        int $orderId,
+        int $paymentId,
+        string $snapToken,
+        ?CarbonInterface $externalSessionExpiresAt = null
+    ): Payment {
+        $result = DB::transaction(function () use ($orderId, $paymentId, $snapToken, $externalSessionExpiresAt): array {
             /** @var Order|null $lockedOrder */
             $lockedOrder = Order::whereKey($orderId)->lockForUpdate()->first();
-            /** @var Payment|null $lockedPayment */
+            /** @var Payment $lockedPayment */
             $lockedPayment = Payment::whereKey($paymentId)->lockForUpdate()->firstOrFail();
 
             if (
                 $lockedPayment->status === PaymentStatus::PAID
                 || ($lockedOrder && in_array($lockedOrder->status, ['paid', 'processing', 'success'], true))
             ) {
-                throw ValidationException::withMessages([
-                    'order_id' => ['Order ini sudah dibayar.'],
-                ]);
+                return [
+                    'outcome' => 'already_paid',
+                    'payment' => $lockedPayment,
+                    'order' => $lockedOrder,
+                ];
+            }
+
+            if (
+                $lockedOrder
+                && (
+                    $lockedOrder->status === 'cancelled'
+                    || $lockedOrder->status === 'expired'
+                    || $lockedOrder->isExpired()
+                )
+            ) {
+                if ($lockedPayment->status === PaymentStatus::PENDING && blank($lockedPayment->snap_token)) {
+                    $lockedPayment->update([
+                        'provider_status' => 'snap_uncertain',
+                    ]);
+                }
+
+                return [
+                    'outcome' => 'order_closed',
+                    'payment' => $lockedPayment->fresh(),
+                    'order' => $lockedOrder,
+                ];
             }
 
             if ($lockedPayment->status !== PaymentStatus::PENDING) {
-                throw new PaymentGatewayException(
-                    'Status pembayaran telah berubah sebelum Snap token disimpan. Silakan muat ulang status pembayaran.'
-                );
+                return [
+                    'outcome' => 'payment_changed',
+                    'payment' => $lockedPayment,
+                    'order' => $lockedOrder,
+                ];
+            }
+
+            $defaultSnapExpiry = now()->addHours(24);
+            $snapExpiresAt = $defaultSnapExpiry;
+            if ($lockedOrder && $lockedOrder->expires_at !== null && $lockedOrder->expires_at->lt($snapExpiresAt)) {
+                $snapExpiresAt = $lockedOrder->expires_at;
+            }
+            if ($externalSessionExpiresAt !== null && $externalSessionExpiresAt->lt($snapExpiresAt)) {
+                $snapExpiresAt = $externalSessionExpiresAt;
             }
 
             $lockedPayment->update([
                 'snap_token' => $snapToken,
-                'snap_expires_at' => now()->addHours(24),
+                'snap_expires_at' => $snapExpiresAt,
+                'snap_session_expires_at' => $externalSessionExpiresAt,
                 'provider_status' => 'pending',
             ]);
 
-            return $lockedPayment->fresh();
+            return [
+                'outcome' => 'finalized',
+                'payment' => $lockedPayment->fresh(),
+                'order' => $lockedOrder,
+            ];
         });
+
+        if ($result['outcome'] === 'already_paid') {
+            throw ValidationException::withMessages([
+                'order_id' => ['Order ini sudah dibayar.'],
+            ]);
+        }
+
+        if ($result['outcome'] === 'order_closed') {
+            /** @var Payment $payment */
+            $payment = $result['payment'];
+            /** @var Order|null $order */
+            $order = $result['order'];
+
+            Log::warning('Midtrans Snap token received after order closed; marked payment uncertain for reconciliation', [
+                'order_id' => $order?->id ?? $orderId,
+                'payment_id' => $payment->id,
+                'midtrans_order_id' => $payment->midtrans_order_id,
+                'order_status' => $order?->status,
+            ]);
+
+            throw new PaymentInFlightException(
+                'Pesanan telah dibatalkan atau melewati batas waktu pembayaran saat transaksi gateway diproses. Status pembayaran ditandai untuk rekonsiliasi; silakan periksa status pesanan Anda.'
+            );
+        }
+
+        if ($result['outcome'] === 'payment_changed') {
+            throw new PaymentGatewayException(
+                'Status pembayaran telah berubah sebelum Snap token disimpan. Silakan muat ulang status pembayaran.'
+            );
+        }
+
+        return $result['payment'];
     }
 
     private function finalizeFailedSnapAttempt(int $orderId, int $paymentId, bool $isUncertain): string
@@ -341,11 +468,34 @@ class PaymentService
         return false;
     }
 
-    private function buildSnapParams(Order $order, Payment $payment): array
+    private function resolveSnapDurationMinutes(Order $order, CarbonInterface $now): ?int
     {
+        if ($order->expires_at === null) {
+            return null;
+        }
+
+        $minMinutes = max(5, (int) config('orders.snap_min_duration_minutes', 5));
+        $remainingSeconds = (int) floor($now->diffInSeconds($order->expires_at, false));
+        $durationMinutes = intdiv($remainingSeconds, 60);
+
+        if ($durationMinutes < $minMinutes) {
+            throw ValidationException::withMessages([
+                'order_id' => ['Sisa waktu pembayaran pesanan terlalu singkat untuk memulai sesi pembayaran baru. Silakan buat pesanan baru.'],
+            ]);
+        }
+
+        return min($durationMinutes, 24 * 60);
+    }
+
+    private function buildSnapParams(
+        Order $order,
+        Payment $payment,
+        ?CarbonInterface $now = null,
+        ?int $durationMinutes = null
+    ): array {
         $amount = (int) round((float) $order->price_snapshot);
 
-        return [
+        $params = [
             'transaction_details' => [
                 'order_id' => $payment->midtrans_order_id,
                 'gross_amount' => $amount,
@@ -361,5 +511,22 @@ class PaymentService
                 'name' => $order->product_name_snapshot,
             ]],
         ];
+
+        if ($order->expires_at !== null) {
+            $effectiveNow = $now ?? now();
+            $effectiveDuration = $durationMinutes ?? $this->resolveSnapDurationMinutes($order, $effectiveNow);
+
+            $params['expiry'] = [
+                'start_time' => $effectiveNow->format('Y-m-d H:i:s O'),
+                'unit' => 'minute',
+                'duration' => $effectiveDuration,
+            ];
+            $params['page_expiry'] = [
+                'unit' => 'minute',
+                'duration' => $effectiveDuration,
+            ];
+        }
+
+        return $params;
     }
 }

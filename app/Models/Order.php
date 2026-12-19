@@ -13,6 +13,10 @@ class Order extends Model
 {
     use HasFactory;
 
+    public const CANCELLATION_REASON_PAYMENT_EXPIRED = 'payment_expired';
+
+    public const CANCELLATION_REASON_CUSTOMER_CANCELLED = 'customer_cancelled';
+
     protected $fillable = [
         'order_number',
         'user_id',
@@ -22,11 +26,26 @@ class Order extends Model
         'product_name_snapshot',
         'price_snapshot',
         'status',
+        'expires_at',
+        'cancelled_at',
+        'cancellation_reason',
     ];
 
     protected $casts = [
         'price_snapshot' => 'decimal:2',
+        'expires_at' => 'datetime',
+        'cancelled_at' => 'datetime',
     ];
+
+    public function isExpired(): bool
+    {
+        return $this->expires_at !== null && $this->expires_at->lte(now());
+    }
+
+    public function isCancelled(): bool
+    {
+        return $this->status === 'cancelled';
+    }
 
     public function user(): BelongsTo
     {

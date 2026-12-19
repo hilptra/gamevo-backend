@@ -3,6 +3,8 @@
 namespace App\Http\Resources;
 
 use App\Enums\PaymentStatus;
+use App\Models\Payment;
+use App\Models\TopUpTransaction;
 use App\Services\TopUp\TopUpProviderManager;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
@@ -33,6 +35,12 @@ class OrderResource extends JsonResource
             || (bool) ($topUpTransaction->response_payload['is_simulated'] ?? false)
         );
 
+        $hasLateSettlement = in_array($this->status, ['cancelled', 'expired'], true)
+            && (
+                $paymentStatus === PaymentStatus::PAID->value
+                || ($payment !== null && $payment->hasLateSettlementReconciliationRequired())
+            );
+
         return [
             'id' => $this->id,
             'order_number' => $this->order_number,
@@ -45,25 +53,63 @@ class OrderResource extends JsonResource
             'status' => $this->status,
             'payment_status' => $paymentStatus,
             'top_up_status' => $topUpStatus,
+            'late_settlement_detected' => $hasLateSettlement,
             'is_simulated' => $isSimulated,
             'environment' => $isSimulated ? 'demo' : null,
-            'failure_message' => $this->resolveSafeFailureMessage($paymentStatus, $topUpStatus),
+            'failure_message' => $this->resolveSafeFailureMessage($paymentStatus, $topUpStatus, $hasLateSettlement),
+            'expires_at' => $this->expires_at?->toIso8601String(),
+            'cancelled_at' => $this->cancelled_at?->toIso8601String(),
+            'cancellation_reason' => $this->cancellation_reason,
+            'can_cancel' => $this->resolveCanCancel($payment, $topUpTransaction),
             'created_at' => $this->created_at,
         ];
+    }
+
+    private function resolveCanCancel(?Payment $payment, ?TopUpTransaction $topUpTransaction): bool
+    {
+        if ($this->status !== 'pending') {
+            return false;
+        }
+
+        if ($this->expires_at !== null && $this->expires_at->lte(now())) {
+            return false;
+        }
+
+        if ($topUpTransaction !== null) {
+            return false;
+        }
+
+        if ($payment !== null && $payment->blocksOrderCancellation()) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
      * Produce a sanitized, user-safe failure message without exposing raw provider
      * responses, internal exceptions, URLs, or credentials.
      */
-    private function resolveSafeFailureMessage(?string $paymentStatus, ?string $topUpStatus): ?string
+    private function resolveSafeFailureMessage(?string $paymentStatus, ?string $topUpStatus, bool $hasLateSettlement = false): ?string
     {
-        if (! in_array($this->status, ['failed', 'expired'], true)) {
+        if (! in_array($this->status, ['failed', 'expired', 'cancelled'], true)) {
             return null;
         }
 
         if ($paymentStatus === PaymentStatus::PAID->value && ($topUpStatus === 'failed' || $this->status === 'failed')) {
             return 'Pembayaran Anda telah diterima, namun pengiriman item top-up gagal diproses oleh provider. Jangan melakukan pembayaran ulang; silakan hubungi tim dukungan dengan menyertakan nomor pesanan Anda.';
+        }
+
+        if ($hasLateSettlement && $this->status === 'cancelled') {
+            return 'Penyedia pembayaran melaporkan pembayaran telah diterima setelah pesanan dibatalkan. Pesanan tetap berstatus dibatalkan sambil menunggu peninjauan atau rekonsiliasi manual, dan pengiriman top-up belum dikonfirmasi atau dijalankan otomatis. Jangan mengulang pembayaran atau membuat pesanan duplikat hingga peninjauan selesai; silakan hubungi tim dukungan dengan menyertakan nomor pesanan Anda.';
+        }
+
+        if ($hasLateSettlement && $this->status === 'expired') {
+            return 'Penyedia pembayaran melaporkan pembayaran telah diterima setelah batas waktu pesanan berakhir. Pesanan tetap berstatus kedaluwarsa sambil menunggu peninjauan atau rekonsiliasi manual, dan pengiriman top-up belum dikonfirmasi atau dijalankan otomatis. Jangan mengulang pembayaran atau membuat pesanan duplikat hingga peninjauan selesai; silakan hubungi tim dukungan dengan menyertakan nomor pesanan Anda.';
+        }
+
+        if ($this->status === 'cancelled') {
+            return 'Pesanan dibatalkan sebelum pembayaran diselesaikan.';
         }
 
         if ($paymentStatus !== null) {

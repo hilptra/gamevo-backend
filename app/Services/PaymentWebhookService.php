@@ -366,6 +366,49 @@ class PaymentWebhookService
             if (! $payment->status->canTransitionTo($targetStatus)) {
                 $isLateSettlement = $targetStatus === PaymentStatus::PAID && $payment->status->isTerminal();
 
+                if ($isLateSettlement && in_array($payment->status, [PaymentStatus::CANCELLED, PaymentStatus::EXPIRED], true)) {
+                    $updates = [];
+
+                    if ($payment->provider_status !== Payment::PROVIDER_STATUS_LATE_SETTLEMENT) {
+                        $updates['provider_status'] = Payment::PROVIDER_STATUS_LATE_SETTLEMENT;
+                    }
+
+                    if ($payment->midtrans_transaction_id === null && $incomingTransactionId !== null) {
+                        $updates['midtrans_transaction_id'] = $incomingTransactionId;
+                    }
+
+                    if ($payment->payment_method === null && $incomingPaymentType !== null) {
+                        $updates['payment_method'] = $incomingPaymentType;
+                    }
+
+                    if ($updates !== []) {
+                        $payment->update($updates);
+                        $payment = $payment->fresh();
+                    }
+
+                    Log::warning('Late settlement reported on terminal cancelled/expired payment; persisted manual reconciliation marker', [
+                        'order_id' => $order->id,
+                        'payment_id' => $payment->id,
+                        'midtrans_order_id' => $payment->midtrans_order_id,
+                        'midtrans_transaction_id' => $payment->midtrans_transaction_id,
+                        'payment_status' => $payment->status->value,
+                        'order_status' => $order->status,
+                        'webhook_log_id' => $log?->id,
+                    ]);
+
+                    $this->markWebhookLogProcessed($log);
+
+                    return $this->buildResult(
+                        outcome: 'late_settlement_requires_review',
+                        payment: $payment,
+                        order: $order,
+                        previousPaymentStatus: $previousPaymentStatus,
+                        previousOrderStatus: $previousOrderStatus,
+                        providerStatus: $payment->provider_status,
+                        reason: 'Late settlement pada payment berstatus terminal membutuhkan penanganan manual.'
+                    );
+                }
+
                 Log::info('Midtrans webhook transition ignored', [
                     'payment_id' => $payment->id,
                     'current_status' => $payment->status->value,

@@ -23,7 +23,7 @@ use App\Http\Controllers\Api\ProfileController;
 use Illuminate\Support\Facades\Route;
 
 // Auth Routes
-Route::prefix('auth')->group(function() {
+Route::prefix('auth')->group(function () {
 
     // Register
     Route::post('register', RegisterController::class)->middleware('throttle:register');
@@ -32,14 +32,14 @@ Route::prefix('auth')->group(function() {
     Route::post('login', [LoginController::class, 'login'])->middleware('throttle:5,1');
 
     // Logout
-    Route::middleware('auth:sanctum')->group(function() {
-        Route::post('logout',[LoginController::class,'logout']);
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::post('logout', [LoginController::class, 'logout']);
     });
 
     // Forgot & Reset Password
     Route::post('forgot-password', [PasswordResetController::class, 'sendResetLink'])->middleware('throttle:3,1');
     Route::post('reset-password', [PasswordResetController::class, 'reset'])->middleware('throttle:3,1');
-    
+
 });
 
 // Verification Routes
@@ -52,15 +52,14 @@ Route::post('email/resend', [EmailVerificationController::class, 'resend'])
     ->middleware(['auth:sanctum', 'throttle:email-verification'])
     ->name('verification.resend');
 
-
-Route::middleware('auth:sanctum')->group(function() {
+Route::middleware('auth:sanctum')->group(function () {
     Route::get('me', [ProfileController::class, 'show'])
         ->middleware('throttle:profile');
 
     // Update Profile
     Route::put('profile', [ProfileController::class, 'update'])
         ->middleware('throttle:profile');
-    
+
     // Change Password
     Route::put('profile/password', [ProfileController::class, 'changePassword'])
         ->middleware('throttle:profile-password');
@@ -74,6 +73,9 @@ Route::middleware('auth:sanctum')->group(function() {
         ->middleware('throttle:orders');
     Route::get('orders/{order}', [OrderController::class, 'show'])
         ->whereNumber('order');
+    Route::post('orders/{order}/cancel', [OrderController::class, 'cancel'])
+        ->whereNumber('order')
+        ->middleware('throttle:orders');
 
     // Payment
     Route::post('payments', [PaymentController::class, 'store'])
@@ -133,4 +135,3 @@ Route::prefix('admin')
 
         Route::get('audit-logs', [AdminAuditLogController::class, 'index']);
     });
-

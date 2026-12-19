@@ -34,7 +34,7 @@ class IndexAdminOrderRequest extends FormRequest
     {
         return [
             'q' => ['nullable', 'string', 'max:100'],
-            'status' => ['nullable', Rule::in(['pending', 'paid', 'processing', 'success', 'failed', 'expired'])],
+            'status' => ['nullable', Rule::in(['pending', 'paid', 'processing', 'success', 'failed', 'expired', 'cancelled'])],
             'payment_status' => ['nullable', Rule::enum(PaymentStatus::class)],
             'top_up_status' => ['nullable', Rule::in(['pending', 'in_flight', 'reconciling', 'success', 'failed'])],
             'needs_reconciliation' => ['nullable', 'boolean'],
