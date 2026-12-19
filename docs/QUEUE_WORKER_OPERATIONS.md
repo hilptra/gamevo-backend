@@ -1,6 +1,6 @@
 # TopUp Game — Queue Worker Operations & Recovery Runbook
 
-Dokumen ini menjelaskan konfigurasi operasional **Laravel Queue Worker** untuk deployment **TopUp Game** berdasarkan implementasi aktual pada `config/queue.php` dan `app/Jobs/ProcessTopUp.php`.
+Dokumen ini menjelaskan konfigurasi operasional **Laravel Queue Worker** untuk deployment **TopUp Game** berdasarkan implementasi aktual pada `config/queue.php`, `app/Jobs/ProcessTopUp.php`, dan `app/Notifications/VerifyEmailQueuedNotification.php`.
 
 > **Catatan Environment:** Nilai `<app_path>`, `<deploy_user>`, dan `<php_binary>` adalah placeholder. Sesuaikan dengan server target. Jangan pernah menjalankan **Supervisor** dan **systemd** secara bersamaan untuk worker yang sama.
 
@@ -19,10 +19,12 @@ Dokumen ini menjelaskan konfigurasi operasional **Laravel Queue Worker** untuk d
 | `ProcessTopUp::$timeout` | `60` detik | `app/Jobs/ProcessTopUp.php` |
 | `ProcessTopUp::$uniqueFor` | `300` detik (`uniqueId() = (string) $order->id`) | `app/Jobs/ProcessTopUp.php` |
 | `ProcessTopUp::$backoff` | `[10, 30, 60]` detik | `app/Jobs/ProcessTopUp.php` |
-| Dispatch timing | `ProcessTopUp::dispatch($order)->afterCommit()` | `PaymentWebhookService`, `PaymentReconciliationService`, `TopUpRecoveryService` |
+| Dispatch timing fulfillment | `ProcessTopUp::dispatch($order)->afterCommit()` | `PaymentWebhookService`, `PaymentReconciliationService`, `TopUpRecoveryService` |
+| Notifikasi email verifikasi | `App\Notifications\VerifyEmailQueuedNotification` (`ShouldQueue`, `ShouldQueueAfterCommit`) | `app/Notifications/VerifyEmailQueuedNotification.php` |
+| Email verification tries/timeout/backoff | `$tries = 3`, `$timeout = 30` detik, `$backoff = [10, 30, 60]` | `RegisterController`, `EmailVerificationController`, `ProfileController` |
 
 ### Aturan Kritis `retry_after` vs `--timeout`
-- `DB_QUEUE_RETRY_AFTER` (`90` detik) **harus lebih besar** daripada `ProcessTopUp::$timeout` (`60` detik) agar job yang masih berjalan tidak dilepas ulang ke worker lain sebelum selesai atau timeout.
+- `DB_QUEUE_RETRY_AFTER` (`90` detik) **harus lebih besar** daripada timeout job/notifikasi terlama (`ProcessTopUp::$timeout = 60` detik, `VerifyEmailQueuedNotification::$timeout = 30` detik) agar job yang masih berjalan tidak dilepas ulang ke worker lain sebelum selesai atau timeout.
 - `stopwaitsecs` (Supervisor) dan `TimeoutStopSec` (systemd) ditetapkan ke **`75` detik** (`> 60` detik timeout job) agar worker sempat menyelesaikan job aktif saat graceful shutdown/restart.
 
 ---

@@ -1,8 +1,8 @@
-# TopUp Game — Demo & Operational Runbook (Midtrans Sandbox + MockTopUpProvider)
+# GAMEVO STORE (TopUp Game) — Demo & Operational Runbook (Midtrans Sandbox + MockTopUpProvider)
 
 > **Status Portfolio:** `READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`
 >
-> Dokumen ini memandu developer, operator, dan portfolio reviewer menjalankan demonstrasi end-to-end **TopUp Game** secara lokal menggunakan **Midtrans Sandbox** dan **`MockTopUpProvider`**, termasuk setup akun admin, pemantauan queue, rekonsiliasi pembayaran, pemulihan fulfillment, dan batasan integrasi.
+> Dokumen ini memandu developer, operator, dan portfolio reviewer menjalankan demonstrasi end-to-end **GAMEVO STORE (TopUp Game)** secara lokal menggunakan **Midtrans Sandbox** dan **`MockTopUpProvider`**, termasuk setup akun admin, Mailpit untuk verifikasi email lokal, pemantauan queue, kedaluwarsa & pembatalan order, rekonsiliasi pembayaran, pemulihan fulfillment, dan batasan integrasi.
 
 > **Peringatan Penting (`MockTopUpProvider` & Sandbox Only):**
 > - Pembayaran hanya berjalan pada **Midtrans Sandbox** (`MIDTRANS_IS_PRODUCTION=false`). Tidak ada transaksi uang sungguhan.
@@ -20,6 +20,7 @@ Pastikan komponen berikut tersedia di lingkungan lokal Anda (misalnya Laragon di
 3. **Node.js** dan **pnpm** untuk `topup-game-frontend`
 4. **Akun Midtrans Sandbox** (Server Key, Client Key, dan opsional Signature Key dari Midtrans Sandbox Dashboard — jangan pernah menggunakan key Production)
 5. **ngrok** (atau tunnel HTTPS sejenis) jika ingin menguji callback/webhook Midtrans Sandbox dari internet ke backend lokal
+6. **Mailpit** *(opsional, disarankan)* jika ingin meninjau email verifikasi akun (`VerifyEmailQueuedNotification`) lewat SMTP lokal (`127.0.0.1:1025`, Web UI `http://localhost:8025`) alih-alih `MAIL_MAILER=log`
 
 ---
 
@@ -37,11 +38,18 @@ Ringkasan konfigurasi inti untuk mode demo lokal:
 | Variabel | Nilai Demo | Fungsi |
 |---|---|---|
 | `APP_ENV` | `local` | Mengaktifkan guard lokal termasuk perintah `php artisan app:create-admin` dan mengizinkan driver `mock` |
-| `QUEUE_CONNECTION` | `database` | Menyimpan job fulfillment `ProcessTopUp` di database agar diproses worker |
+| `APP_URL` | `http://127.0.0.1:8000` | Wajib cocok persis dengan host/port backend aktual agar signed URL verifikasi email valid |
+| `FRONTEND_URL` | `http://localhost:3000` | Tujuan redirect tautan verifikasi email (`/verify-email`) & reset password |
+| `QUEUE_CONNECTION` | `database` | Menyimpan job fulfillment `ProcessTopUp` dan notifikasi `VerifyEmailQueuedNotification` di database |
+| `MAIL_MAILER` | `log` *(atau `smtp` + Mailpit `127.0.0.1:1025`)* | Mengirim email verifikasi terantre ke log atau inbox lokal Mailpit |
 | `MIDTRANS_SERVER_KEY` | `<sandbox_server_key>` | Server key Midtrans Sandbox |
 | `MIDTRANS_CLIENT_KEY` | `<sandbox_client_key>` | Client key Midtrans Sandbox (digunakan frontend Snap) |
 | `MIDTRANS_SIGNATURE_KEY` | *(kosong atau key khusus)* | Opsional: kosong = fallback ke `MIDTRANS_SERVER_KEY`; isi jika akun Sandbox memisahkan key signature webhook |
 | `MIDTRANS_IS_PRODUCTION` | `false` | Wajib `false` untuk menjaga transaksi tetap di Midtrans Sandbox |
+| `ORDER_PAYMENT_EXPIRY_MINUTES` | `15` | Batas waktu order belum dibayar (`min. 5` menit, mengikuti `ORDER_SNAP_MIN_DURATION_MINUTES`) |
+| `ORDER_EXPIRE_BATCH_SIZE` | `100` | Maksimum order overdue yang diproses per batch `orders:expire-unpaid` |
+| `ORDER_SNAP_REUSE_BUFFER_SECONDS` | `60` | Buffer aman sebelum deadline untuk menolak reuse Snap token lama |
+| `ORDER_EXPIRE_SNAP_GRACE_SECONDS` | `120` | Masa tenggang setelah `snap_session_expires_at` sebelum order ditutup otomatis |
 | `TOPUP_PROVIDER` | `mock` | Mengaktifkan `MockTopUpProvider` |
 | `TOPUP_MOCK_MODE` | `always_success` | Mode simulasi fulfillment default (`always_success`) |
 | `IAK_ENABLED` | `false` | Menonaktifkan integrasi IAK (IAK belum dihubungkan ke flow fulfillment demo) |
@@ -99,7 +107,7 @@ php artisan serve
 ```powershell
 php artisan queue:work database --tries=3 --sleep=3 --timeout=60
 ```
-> Job fulfillment `ProcessTopUp` berjalan secara asynchronous melalui database queue (`QUEUE_CONNECTION=database`). Opsi `--tries=3 --sleep=3 --timeout=60` selaras dengan `ProcessTopUp::$tries = 3`, `$timeout = 60`, dan `DB_QUEUE_RETRY_AFTER=90` pada `config/queue.php`. Jika Terminal 2 tidak aktif, pembayaran yang sudah lunas (`PAID`) akan tertahan menunggu worker memproses top-up.
+> Job fulfillment `ProcessTopUp` dan notifikasi `VerifyEmailQueuedNotification` berjalan secara asynchronous melalui database queue (`QUEUE_CONNECTION=database`). Opsi `--tries=3 --sleep=3 --timeout=60` selaras dengan `ProcessTopUp::$tries = 3`, `$timeout = 60`, dan `DB_QUEUE_RETRY_AFTER=90` pada `config/queue.php`. Jika Terminal 2 tidak aktif, pembayaran yang sudah lunas (`PAID`) dan pengiriman email verifikasi terantre akan tertahan menunggu worker. Untuk menguji auto-expiration order overdue secara lokal tanpa menjalankan cron OS, jalankan `php artisan orders:expire-unpaid` sesuai kebutuhan.
 
 **Terminal 3 — Frontend (`topup-game-frontend`):**
 ```powershell
@@ -127,10 +135,10 @@ Agar Midtrans Sandbox dapat mengirim notification webhook ke backend lokal:
 
 Ikuti alur berikut saat melakukan demo ke reviewer:
 
-1. **Akses Katalog & Pilih Game/Produk:** Buka frontend (`http://localhost:3000`), pilih game dan nominal produk yang diinginkan.
+1. **Registrasi, Verifikasi Email, & Pilih Game/Produk:** Buka frontend (`http://localhost:3000`), daftar akun lalu konfirmasi verifikasi email lewat tautan Mailpit/log di halaman `/verify-email`, atau langsung jelajahi katalog **GAMEVO STORE** dan pilih produk.
 2. **Validasi Akun Game (Limitation Notice):** Masukkan User ID (dan Server ID jika game memerlukannya).
    - **Batasan Penting:** Endpoint `POST /api/games/{game}/validate-account` (`OrderService::validateGameAccount()`) saat ini bersifat **format-only / MVP stub** (menghasilkan placeholder seperti `Player_` + 4 karakter terakhir), **bukan** verifikasi live ke server publisher game.
-3. **Pembuatan Order (`POST /api/orders`):** Submit checkout di halaman `/checkout`; backend memvalidasi produk/game aktif dan mengunci `product_name_snapshot` serta `price_snapshot` dengan status order awal `pending`.
+3. **Pembuatan Order (`POST /api/orders`) & Batas Waktu:** Submit checkout di halaman `/checkout`; backend memvalidasi produk/game aktif, mengunci `product_name_snapshot` & `price_snapshot`, dan menghitung `expires_at` (`pending`). Pada halaman `/orders/[id]` dan `/payment/[orderId]`, countdown waktu bayar tampil dan tombol **Batalkan Pesanan** (`POST /api/orders/{order}/cancel`) tersedia selama tidak diblokir sesi pembayaran aktif.
 4. **Inisiasi Pembayaran (`POST /api/payments`):** Pada halaman `/payment/[orderId]`, frontend memanggil `POST /api/payments` untuk membuat atau menggunakan ulang record `Payment` aktif serta memperoleh `snap_token` Midtrans Sandbox.
 5. **Pembayaran via Midtrans Snap Sandbox:** Customer membuka popup Midtrans Snap Sandbox menggunakan `snap_token` tersebut dan menyelesaikan simulasi pembayaran (misalnya Virtual Account / QRIS / e-wallet simulator di Midtrans Sandbox).
 6. **Webhook `/api/webhooks/payment` & Status Pembayaran `PAID`:** Midtrans mengirim notification ke `POST /api/webhooks/payment` (atau disinkronkan manual dengan `php artisan payments:reconcile --payment=<id>` / `--order=<midtrans_order_id>`). Status `Payment` berubah menjadi `PAID`.
@@ -174,9 +182,13 @@ Kedua perintah operasional ini dirancang hanya untuk **satu target spesifik per 
    - **Opsi wajib:** `--order=<order_number>` (`order_number` internal yang tidak boleh kosong).
    - **Fokus:** Menangani satu **TopUpTransaction** yang sudah dibayar (`PAID`) tetapi fulfillment-nya tertahan atau gagal sementara sesuai aturan eligibilitas `TopUpRecoveryService` (menolak transaksi yang berstatus `REFUNDED`, `reconciliation_required = true`, atau state ambigu).
 
+3. **`php artisan orders:expire-unpaid [--batch-size=<N>]`**
+   - **Opsi opsional:** `--batch-size=<N>` (bilangan bulat positif, default mengikuti `ORDER_EXPIRE_BATCH_SIZE=100`).
+   - **Fokus:** Memindai order `pending` yang telah melewati `expires_at` maupun masa tenggang `snap_session_expires_at` secara terbatch di bawah lock (`Order → Payment → TopUpTransaction`) agar order tidak ditutup selagi sesi Snap eksternal berpotensi masih berjalan.
+
 ### C. Penanganan Failed Top-Up, Late Settlement, & Refund
 
-- **Late Settlement:** Webhook atau `payments:reconcile` memproses settlement yang datang terlambat tanpa merusak monotonisitas status maupun mengeksekusi fulfillment ganda.
+- **Late Settlement:** Webhook atau `payments:reconcile` yang menerima `settlement` setelah order ditutup lokal (`expired` / `cancelled`) tetap mencatat status pembayaran secara monotonik bersama penanda persisten **`late_settlement_requires_review`**, memblokir retry payment baru, **tidak pernah** mendispatch fulfillment otomatis, dan menampilkan peringatan di Customer maupun Admin UI.
 - **Status `reconciling`:** Transaksi top-up dengan status `reconciling` menunjukkan hasil provider belum pasti atau sedang dalam proses inquiry/verifikasi. **Dilarang melakukan blind retry (`process()`)** pada transaksi `reconciling` karena berisiko menimbulkan fulfillment ganda jika integrasi vendor aktif.
 - **Failed Top-Up & Refund:** Jika top-up benar-benar gagal permanen setelah pembayaran lunas, penanganan refund mengikuti guard database dan kebijakan operasional admin; jangan ubah data historis database secara manual.
 
@@ -197,7 +209,7 @@ Kedua perintah operasional ini dirancang hanya untuk **satu target spesifik per 
 
 ## 9. Batasan Operasional & Referensi Lanjutan (`Operations Boundary`)
 
-Aplikasi pada konfigurasi demo lokal ini **tidak** menjalankan daemon scheduler atau supervisor secara otomatis. Pada file `routes/console.php`, belum ada scheduled task produksi yang diaktifkan (hanya perintah default `inspire`), sehingga seluruh rekonsiliasi maupun recovery pada demo lokal dijalankan secara manual melalui CLI atau dibaca desain operasionalnya pada dokumen terkait berikut:
+Aplikasi pada konfigurasi demo lokal ini **tidak** menjalankan daemon scheduler host atau supervisor secara otomatis. Pada file `routes/console.php`, saat ini terdaftar satu scheduled task **`orders:expire-unpaid`** (`everyMinute()->withoutOverlapping(10)`), sedangkan rekonsiliasi pembayaran maupun recovery tetap dijalankan manual per target melalui CLI dan spesifikasi batch sweep (`*-stale`) baru berstatus desain. Rincian operasional lanjutan tersedia pada dokumen terkait berikut:
 
 - [Queue Worker Operations](QUEUE_WORKER_OPERATIONS.md) — Konfigurasi dan operasional worker queue (Supervisor / systemd) untuk deployment.
 - [Scheduler Operations](SCHEDULER_OPERATIONS.md) — Operasional cron Laravel Scheduler.

@@ -1,7 +1,7 @@
 # Entity Relationship Diagram (ERD)
 
 > **Catatan Schema & Status Portfolio:**
-> - Dokumen ini menggambarkan struktur schema database aktual berdasarkan **20 file migration** di `database/migrations/` pada repository `topup-game-backend` (**16 tabel domain/operasional** pada diagram ERD + **8 tabel infrastruktur Laravel/Sanctum** + tabel `migrations` = **25 tabel**).
+> - Dokumen ini menggambarkan struktur schema database aktual berdasarkan **22 file migration** di `database/migrations/` pada repository `topup-game-backend` (**16 tabel domain/operasional** pada diagram ERD + **8 tabel infrastruktur Laravel/Sanctum** + tabel `migrations` = **25 tabel**).
 > - Target status portfolio saat ini: **`READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`** (Midtrans Sandbox + `MockTopUpProvider`; belum production-ready).
 > - Lihat juga [README Backend](../README.md) dan [PostgreSQL Backup & Recovery Runbook](DATABASE_BACKUP_RECOVERY.md).
 
@@ -132,7 +132,10 @@ erDiagram
         string game_server_id
         string product_name_snapshot
         decimal price_snapshot
-        enum status
+        string status
+        timestamp expires_at
+        timestamp cancelled_at
+        string cancellation_reason
         timestamp created_at
         timestamp updated_at
     }
@@ -147,6 +150,7 @@ erDiagram
         string snap_token
         timestamp snap_requested_at
         timestamp snap_expires_at
+        timestamp snap_session_expires_at
         decimal amount
         string status
         string provider_status
@@ -309,8 +313,11 @@ Constraint & Index tambahan:
 | `game_server_id` | `string` | nullable | Wajib jika `games.requires_server_id = true` |
 | `product_name_snapshot` | `string` | not null | Snapshot nama produk saat order dibuat |
 | `price_snapshot` | `decimal(12,2)` | not null | Snapshot harga terkunci saat order dibuat |
-| `status` | `enum` | default `'pending'` | `'pending'`, `'paid'`, `'processing'`, `'success'`, `'failed'`, `'expired'` |
-| `created_at` / `updated_at` | `timestamp` | nullable | Index: `orders_user_created_at_index`, `orders_status_index`, `orders_created_at_id_index`, `orders_status_created_at_id_index` |
+| `status` | `string(32)` | default `'pending'` | CHECK constraint PostgreSQL (`2026_12_18_000001`): `'pending'`, `'paid'`, `'processing'`, `'success'`, `'failed'`, `'expired'`, `'cancelled'` |
+| `expires_at` | `timestamp` | nullable | Batas waktu pembayaran server-side saat order dibuat (`2026_12_18_000001`) |
+| `cancelled_at` | `timestamp` | nullable | Timestamp saat order dibatalkan oleh customer (`2026_12_18_000001`) |
+| `cancellation_reason` | `string(64)` | nullable | Alasan pembatalan (mis. `customer_cancelled`) |
+| `created_at` / `updated_at` | `timestamp` | nullable | Index: `orders_user_created_at_index`, `orders_status_index`, `orders_status_expires_at_index`, `orders_created_at_id_index`, `orders_status_created_at_id_index` |
 
 #### `payments`
 | Kolom | Tipe | Constraint & Default | Keterangan |
@@ -323,10 +330,11 @@ Constraint & Index tambahan:
 | `midtrans_transaction_id` | `string` | nullable | |
 | `snap_token` | `string` | nullable | |
 | `snap_requested_at` | `timestamp` | nullable | Mendukung deteksi in-flight / uncertain Snap request |
-| `snap_expires_at` | `timestamp` | nullable | |
+| `snap_expires_at` | `timestamp` | nullable | Deadline window reuse token lokal |
+| `snap_session_expires_at` | `timestamp` | nullable | Estimasi deadline sesi eksternal Midtrans Snap (`2026_12_19_000001`) untuk grace window auto-expiration |
 | `amount` | `decimal(12,2)` | not null | |
 | `status` | `string(32)` | not null, default `'pending'` | CHECK constraint PostgreSQL sesuai `PaymentStatus` (`pending`, `paid`, `challenged`, `failed`, `cancelled`, `expired`, `refunded`) |
-| `provider_status` | `string(32)` | nullable | Status mentah gateway / lifecycle Snap (mis. `settlement`, `requesting_snap`, `snap_uncertain`, `gateway_error`) |
+| `provider_status` | `string(32)` | nullable | Status mentah gateway / lifecycle Snap (mis. `settlement`, `requesting_snap`, `snap_uncertain`, `gateway_error`, `late_settlement_requires_review`) |
 | `fraud_status` | `string(32)` | nullable | Fraud status dari Midtrans (`accept`, `challenge`, `deny`) |
 | `paid_at` | `timestamp` | nullable | |
 | `created_at` / `updated_at` | `timestamp` | nullable | Index: `payments_created_at_id_index`, `payments_status_created_at_id_index`, dan partial unique index `payments_one_active_per_order_unique` (`WHERE status IN ('pending', 'paid', 'challenged')`) |
@@ -398,7 +406,7 @@ Constraint & Index tambahan:
 Nilai yang valid: `currency`, `membership`, `wallet_balance`.
 
 ### 3.2 `orders.status`
-Nilai enum kolom `orders.status`: `pending`, `paid`, `processing`, `success`, `failed`, `expired`.
+Nilai valid kolom `orders.status` (`string(32)`, dikunci CHECK constraint PostgreSQL `orders_status_check` pada `2026_12_18_000001_add_expiration_and_cancellation_to_orders_table.php`): `pending`, `paid`, `processing`, `success`, `failed`, `expired`, `cancelled`.
 
 ### 3.3 `payments.status` (`App\Enums\PaymentStatus`) vs Status Midtrans
 Status internal `payments.status` **berbeda** dengan nilai mentah `transaction_status` dari Midtrans.
@@ -438,5 +446,5 @@ Selain 16 tabel domain di atas, migration repository juga mendefinisikan **8 tab
 | `password_reset_tokens` | `0001_01_01_000000_create_users_table.php` + `2026_12_13_000001` | Token reset password (`email` PK + unique index `LOWER(TRIM(email))`) |
 | `sessions` | `0001_01_01_000000_create_users_table.php` | Session store Laravel |
 | `cache`, `cache_locks` | `0001_01_01_000001_create_cache_table.php` | Cache & atomic lock driver database |
-| `jobs`, `job_batches`, `failed_jobs` | `0001_01_01_000002_create_jobs_table.php` | Queue worker database (`ProcessTopUp`) dan pencatatan job gagal |
+| `jobs`, `job_batches`, `failed_jobs` | `0001_01_01_000002_create_jobs_table.php` | Queue worker database (`ProcessTopUp` dan `VerifyEmailQueuedNotification`) serta pencatatan job gagal |
 | `personal_access_tokens` | `2026_09_23_122142_create_personal_access_tokens_table.php` | Token autentikasi Bearer Laravel Sanctum (`morphs('tokenable')`) |

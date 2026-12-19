@@ -1,10 +1,10 @@
-# TopUp Game — Backend API
+# GAMEVO STORE (TopUp Game) — Backend API
 
 > **Status Proyek:** **`READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`**
 >
-> Backend ini dirancang untuk demonstrasi portfolio end-to-end menggunakan **Midtrans Snap Sandbox** dan **`MockTopUpProvider`**. Proyek ini **belum siap produksi** untuk transaksi nyata dengan vendor eksternal.
+> Backend ini dirancang untuk demonstrasi portfolio end-to-end **GAMEVO STORE (TopUp Game)** menggunakan **Midtrans Snap Sandbox** dan **`MockTopUpProvider`**. Proyek ini **belum siap produksi** untuk transaksi nyata dengan vendor eksternal.
 
-REST API backend untuk platform **TopUp Game** berbasis **Laravel 12** (PHP 8.2+), **PostgreSQL**, dan **Laravel Sanctum** dengan fokus pada keandalan alur transaksi (`Order → Payment → Top-Up Transaction`), integritas pembayaran webhook, serta keamanan concurrency dan recovery.
+REST API backend untuk platform **GAMEVO STORE (TopUp Game)** berbasis **Laravel 12** (PHP 8.2+), **PostgreSQL**, dan **Laravel Sanctum** dengan fokus pada keandalan alur transaksi (`Order → Payment → Top-Up Transaction`), integritas pembayaran webhook, kedaluwarsa & pembatalan order yang aman, verifikasi email terantre, serta keamanan concurrency dan recovery.
 
 ---
 
@@ -41,15 +41,17 @@ Backend memisahkan siklus hidup transaksi menjadi tiga entitas inti agar status 
 
 | Entitas | Peran | Status Utama |
 | --- | --- | --- |
-| **Order** (`orders`) | Barang/produk yang dibeli pengguna beserta snapshot harga (`price_snapshot`) & nama (`product_name_snapshot`) saat checkout. | `pending`, `paid`, `processing`, `success`, `failed`, `expired` |
-| **Payment** (`payments`) | Percobaan pembayaran Midtrans Snap beserta log audit (`payment_webhook_logs`), signature, dan nominal. | `pending`, `paid`, `challenged`, `failed`, `cancelled`, `expired`, `refunded` |
+| **Order** (`orders`) | Barang/produk yang dibeli pengguna beserta snapshot harga (`price_snapshot`), nama (`product_name_snapshot`), `expires_at`, dan info pembatalan (`cancelled_at`, `cancellation_reason`). | `pending`, `paid`, `processing`, `success`, `failed`, `expired`, `cancelled` |
+| **Payment** (`payments`) | Percobaan pembayaran Midtrans Snap beserta log audit (`payment_webhook_logs`), signature, nominal, dan `snap_session_expires_at`. | `pending`, `paid`, `challenged`, `failed`, `cancelled`, `expired`, `refunded` |
 | **Top-Up Transaction** (`top_up_transactions`) | Status fulfillment ke provider top-up beserta `idempotency_key`, `attempt_count`, dan flag `reconciliation_required`. | `pending`, `in_flight`, `reconciling`, `success`, `failed` |
 
 > **Prinsip Kritis:** Pembayaran berstatus `PAID` **tidak otomatis** berarti top-up `SUCCESS`. Jika payment `PAID`, job `ProcessTopUp` tetap harus melewati lock ordering **`Order → Payment → TopUpTransaction`**, pemeriksaan refund guard, serta pelaporan hasil provider sebelum order dinyatakan `success`.
 
 Komponen arsitektur utama di `app/`:
-- **Customer & Public API:** Katalog game (`GameController`), produk (`ProductController`), validasi format akun & pembuatan order (`OrderController`, `OrderService`), inisiasi Snap Sandbox (`PaymentController`, `PaymentService`), dan handler webhook (`PaymentWebhookController`, `PaymentWebhookService`).
-- **Admin API (`/api/admin/*`):** Dashboard analytics, manajemen Game & Product, manajemen Provider Mapping, monitoring Orders/Payments/Top-Ups (read-only), Users (read-only), dan Audit Logs (`AdminAuditLog`).
+- **Customer & Public API:** Katalog game (`GameController`), produk (`ProductController`), caching opsi filter katalog publik (`CatalogQueryService::getActiveFilterOptions()`, TTL 300 detik + invalidasi after-commit), validasi format akun & pembuatan/pembatalan order (`OrderController`, `OrderService`), inisiasi Snap Sandbox (`PaymentController`, `PaymentService`), dan handler webhook (`PaymentWebhookController`, `PaymentWebhookService`).
+- **Queued Email Verification & CORS Rate-Limit Header:** Model `User` mengimplementasikan `MustVerifyEmail` dengan `VerifyEmailQueuedNotification` (`ShouldQueue`, `ShouldQueueAfterCommit`), meneruskan signed verification URL ke frontend `/verify-email` tanpa butuh Bearer token saat verifikasi, mereset `email_verified_at` ketika email profil berubah, serta mengekspos header `Retry-After` melalui `config/cors.php`.
+- **Order Expiration, Cancellation & Late Settlement Safety:** Kebijakan di `config/orders.php` (`ORDER_PAYMENT_EXPIRY_MINUTES`, `snap_session_expires_at`, `ORDER_SNAP_REUSE_BUFFER_SECONDS`, `ORDER_EXPIRE_SNAP_GRACE_SECONDS`) menjaga agar order hanya kedaluwarsa setelah batas waktu lokal maupun sesi eksternal Snap aman, memblokir pembatalan manual (`POST /api/orders/{order}/cancel`) bila ada percobaan pembayaran yang memblokir, dan menandai `late_settlement_requires_review` secara persisten jika settlement masuk terlambat tanpa memicu fulfillment otomatis.
+- **Admin API (`/api/admin/*`):** Dashboard analytics, manajemen Game & Product (beserta invalidasi cache filter katalog), manajemen Provider Mapping, monitoring Orders/Payments/Top-Ups (read-only), Users (read-only), dan Audit Logs (`AdminAuditLog`).
 - **Provider Abstraction:** `TopUpProviderInterface`, `ProvidesTopUpIdentity`, `SupportsTopUpStatusInquiry`, dan `TopUpProviderManager` (hanya driver `mock` yang terhubung; `mock` diblokir otomatis pada `APP_ENV=production`).
 - **IAK Sandbox Integration Readiness (Isolated / Inactive):** `IakSandboxConfig`, `IakClient`, `IakTopUpProvider`, `IakPriceListSnapshotExporter`, `IakCatalogMatcher`, dan `IakCallbackController` tersedia sebagai persiapan integrasi vendor masa depan, **belum terhubung** ke `TopUpProviderManager` / `ProcessTopUp`, dan endpoint callback IAK dinonaktifkan secara default.
 
@@ -116,7 +118,15 @@ Konfigurasi yang direkomendasikan di `.env` lokal untuk menjalankan portfolio de
 
 ```dotenv
 APP_ENV=local
+APP_URL=http://127.0.0.1:8000
+FRONTEND_URL=http://localhost:3000
+CORS_ALLOWED_ORIGINS=http://localhost:3000
 MIDTRANS_IS_PRODUCTION=false
+ORDER_PAYMENT_EXPIRY_MINUTES=15
+ORDER_EXPIRE_BATCH_SIZE=100
+ORDER_SNAP_MIN_DURATION_MINUTES=5
+ORDER_SNAP_REUSE_BUFFER_SECONDS=60
+ORDER_EXPIRE_SNAP_GRACE_SECONDS=120
 TOPUP_PROVIDER=mock
 TOPUP_MOCK_MODE=always_success
 IAK_ENABLED=false
@@ -127,6 +137,8 @@ QUEUE_CONNECTION=database
 ```
 
 - **Midtrans Sandbox:** Tetap memerlukan `MIDTRANS_SERVER_KEY` dan `MIDTRANS_CLIENT_KEY` Sandbox yang valid agar pembuatan Snap token dan verifikasi webhook berfungsi.
+- **Email Verification & Mailpit Lokal (Opsional):** Secara default `.env.example` menggunakan `MAIL_MAILER=log`. Untuk menguji pengiriman email verifikasi nyata secara lokal, gunakan Mailpit (`MAIL_MAILER=smtp`, `MAIL_HOST=127.0.0.1`, `MAIL_PORT=1025`, Web UI `http://localhost:8025`) dan pastikan `APP_URL` sama persis dengan alamat backend agar signed URL valid.
+- **Order Expiration & Snap Grace Policy:** Variabel `ORDER_*` mengatur batas waktu order belum dibayar (`15` menit default, minimum clamp `5` menit sesuai `ORDER_SNAP_MIN_DURATION_MINUTES`), buffer reuse Snap (`60` detik), dan masa tenggang setelah sesi Snap berakhir (`120` detik) sebelum `orders:expire-unpaid` menutup order.
 - **Mock Provider:** `TOPUP_MOCK_MODE` mendukung `always_success`, `always_pending`, `always_failed`, dan `random` (disarankan `always_success` untuk demo). `TopUpProviderManager` dan `MockTopUpProvider` menolak eksekusi apabila `APP_ENV=production`.
 - **IAK Isolation:** Membiarkan `IAK_ENABLED=false` dan `IAK_IS_PRODUCTION=false` memastikan demo berjalan 100% tanpa akun, KTP, deposit, atau kredensial vendor eksternal.
 
@@ -157,7 +169,7 @@ Seluruh rute API terdaftar pada [`routes/api.php`](routes/api.php):
 | **Auth & Verifikasi** | `POST /api/auth/{register,login,logout,forgot-password,reset-password}`, `GET /api/email/verify/{id}/{hash}`, `POST /api/email/resend` | Sanctum auth, rate-limited |
 | **Profil Customer** | `GET /api/me`, `PUT /api/profile`, `PUT /api/profile/password` | Dilindungi `auth:sanctum` |
 | **Katalog Publik** | `GET /api/games`, `GET /api/games/{slug}`, `GET /api/products` | Filter taxonomy & metadata katalog |
-| **Order & Payment** | `POST /api/games/{game}/validate-account`, `GET/POST /api/orders`, `GET /api/orders/{order}`, `POST /api/payments` | Customer ownership & rate-limited |
+| **Order & Payment** | `POST /api/games/{game}/validate-account`, `GET/POST /api/orders`, `GET /api/orders/{order}`, `POST /api/orders/{order}/cancel`, `POST /api/payments` | Customer ownership, pembatalan manual terproteksi, & rate-limited |
 | **Webhooks** | `POST /api/webhooks/payment`, `POST /api/webhooks/topup/iak` | Webhook Midtrans aktif; callback inbox IAK terisolasi & nonaktif default (`IAK_CALLBACK_ENABLED=false`) |
 | **Admin API** (`/api/admin/*`) | `dashboard`, `games`, `products`, `orders`, `payments`, `top-ups`, `users`, `audit-logs`, **`provider-mappings`** | Middleware `['auth:sanctum', 'admin', 'throttle:admin']`. Catatan: `/api/admin/provider-mappings` tersedia di **Backend API saja** dan belum memiliki halaman UI di frontend. |
 
@@ -168,6 +180,7 @@ Diverifikasi langsung dari `app/Console/Commands/`:
 | Command & Signature | Fungsi |
 | --- | --- |
 | `php artisan app:create-admin` | Membuat akun admin pertama secara interaktif (hanya diizinkan saat `APP_ENV=local`). |
+| `php artisan orders:expire-unpaid {--batch-size=}` | Memindai dan mengekspirasikan order belum dibayar yang melewati batas waktu serta masa tenggang Snap secara aman di bawah lock. |
 | `php artisan payments:reconcile {--payment=} {--order=}` | Rekonsiliasi status satu payment lokal (`--payment=<id>` atau `--order=<midtrans_order_id>`) ke Midtrans Get Status API. |
 | `php artisan topups:recover --order=<order_number>` | Pemulihan idempotent satu order `PAID` yang belum selesai fulfillment (menolak `reconciliation_required = true`, `REFUNDED`, atau state ambigu). |
 | `php artisan iak:price-list {--status=active} {--export}` | Preview read-only katalog IAK Sandbox (`active`, `all`, `non-active`), serta opsional ekspor snapshot JSON ter-sanitasi ke `storage/app/iak-catalogs/`. |
@@ -178,9 +191,11 @@ Diverifikasi langsung dari `app/Console/Commands/`:
 ## H. Queue & Operasional
 
 - **Queue Connection:** Menggunakan `QUEUE_CONNECTION=database` (`config/queue.php`) dengan `retry_after = 90` detik.
-- **Konfigurasi Job (`ProcessTopUp`):** `ShouldQueue` + `ShouldBeUnique` (`uniqueFor = 300`), `$tries = 3`, `$timeout = 60` detik, `$backoff = [10, 30, 60]`.
-- **Operasional Demo:** Worker **wajib dijalankan manual** (`php artisan queue:work database --tries=3 --sleep=3 --timeout=60`) agar order `paid` diproses oleh `MockTopUpProvider`. Hindari `composer run dev` untuk demo karena menjalankan `queue:listen --tries=1`.
-- **Recovery & Scheduler:** `payments:reconcile` dan `topups:recover` sengaja dibatasi satu target per eksekusi. `routes/console.php` tidak mendaftarkan task terjadwal; scheduler dan batch recovery sweep belum menjadi runtime automation.
+- **Beban Kerja Queue (`ProcessTopUp` & `VerifyEmailQueuedNotification`):**
+  - `App\Jobs\ProcessTopUp`: `ShouldQueue` + `ShouldBeUnique` (`uniqueFor = 300`), `$tries = 3`, `$timeout = 60` detik, `$backoff = [10, 30, 60]`.
+  - `App\Notifications\VerifyEmailQueuedNotification`: `ShouldQueue` + `ShouldQueueAfterCommit`, `$tries = 3`, `$timeout = 30` detik, `$backoff = [10, 30, 60]`.
+- **Operasional Demo:** Worker **wajib dijalankan manual** (`php artisan queue:work database --tries=3 --sleep=3 --timeout=60`) agar order `paid` dan pengiriman email verifikasi terantre diproses. Hindari `composer run dev` untuk demo karena menjalankan `queue:listen --tries=1`.
+- **Recovery & Scheduler:** `routes/console.php` mendaftarkan `orders:expire-unpaid` setiap menit (`everyMinute()->withoutOverlapping(10)`). Sementara itu `payments:reconcile` dan `topups:recover` sengaja dibatasi satu target per eksekusi manual, dan batch recovery sweep (`*-stale`) tetap berstatus desain (*belum diimplementasikan*).
 
 Lihat detail di [Queue Worker Operations](docs/QUEUE_WORKER_OPERATIONS.md), [Scheduler Operations](docs/SCHEDULER_OPERATIONS.md), dan [Safe Batch Sweep Design](docs/SAFE_BATCH_SWEEP_DESIGN.md).
 
@@ -224,7 +239,7 @@ php vendor/bin/pest -c phpunit.pgsql.xml
 5. **IAK adapter belum terhubung ke fulfillment orchestrator:** `TopUpProviderManager` hanya mengaktifkan `mock`.
 6. **IAK callback inbox terisolasi & nonaktif:** `POST /api/webhooks/topup/iak` tidak memproses status transaksi dan default disabled.
 7. **Queue worker dijalankan manual saat demo lokal:** Menggunakan `php artisan queue:work`.
-8. **Scheduler & batch recovery sweep belum aktif:** Masih berupa spesifikasi desain tanpa runtime cron automation.
+8. **Batch recovery sweep (`*-stale`) & cron host lokal belum aktif:** `routes/console.php` sudah menjadwalkan `orders:expire-unpaid`, tetapi pada demo lokal cron OS belum dijalankan otomatis sehingga eksekusi dijalankan manual bila diperlukan; perintah batch `payments:reconcile-stale` / `topups:recover-stale` masih berupa spesifikasi desain.
 9. **Template Supervisor/systemd belum diverifikasi di server produksi:** Hanya tersedia sebagai template konfigurasi.
 10. **Restore drill PostgreSQL belum diverifikasi:** Runbook backup/recovery tersedia, tetapi uji pemulihan ke server terpisah belum dieksekusi.
 11. **CSP masih Report-Only & verifikasi browser Midtrans Snap belum lengkap:** Kebijakan CSP frontend belum enforced dan pengujian visual browser end-to-end seluruh skenario belum selesai penuh.
@@ -233,6 +248,7 @@ php vendor/bin/pest -c phpunit.pgsql.xml
 
 ## K. Indeks Dokumentasi
 
+- [Portfolio & Engineering Handover](docs/PORTFOLIO_HANDOVER.md) — Ringkasan arsitektur, engineering, keamanan, pengujian, dan handover proyek.
 - [Demo & Operational Runbook](docs/DEMO_RUNBOOK.md) — Panduan setup lokal, ngrok/webhook, dan pemantauan demo.
 - [Queue Worker Operations](docs/QUEUE_WORKER_OPERATIONS.md) — Konfigurasi worker, monitoring antrean, dan recovery failed job.
 - [Scheduler Operations](docs/SCHEDULER_OPERATIONS.md) — Operasional cron tunggal dan status `routes/console.php`.

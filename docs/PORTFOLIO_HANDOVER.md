@@ -1,8 +1,8 @@
-# TopUp Game — Portfolio & Engineering Handover
+# GAMEVO STORE (TopUp Game) — Portfolio & Engineering Handover
 
 > **Status Proyek:** **`READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`**
 >
-> Dokumen ini merupakan ringkasan arsitektur, engineering, keamanan, pengujian, serta panduan serah-terima (*handover*) proyek **TopUp Game** untuk keperluan presentasi portfolio, wawancara teknis, demonstrasi aplikasi, developer handover, dan evaluasi akademik.
+> Dokumen ini merupakan ringkasan arsitektur, engineering, keamanan, pengujian, serta panduan serah-terima (*handover*) proyek **GAMEVO STORE (TopUp Game)** untuk keperluan presentasi portfolio, wawancara teknis, demonstrasi aplikasi, developer handover, dan evaluasi akademik.
 >
 > **Batasan Utama:** Proyek ini adalah aplikasi demonstrasi portfolio web-only menggunakan **Midtrans Snap Sandbox** dan **`MockTopUpProvider`** (simulasi fulfillment tanpa pengiriman item atau voucher nyata ke akun game). Proyek ini **bukan** layanan top-up produksi.
 
@@ -35,11 +35,11 @@
 
 ## 1. Project Overview
 
-**TopUp Game** adalah aplikasi web full-stack untuk pembelian produk top-up game dan voucher digital yang dirancang dengan pemisahan ketat antara pemrosesan pesanan, pembayaran, dan eksekusi fulfillment.
+**GAMEVO STORE (TopUp Game)** adalah aplikasi web full-stack untuk pembelian produk top-up game dan voucher digital yang dirancang dengan pemisahan ketat antara pemrosesan pesanan, pembayaran, dan eksekusi fulfillment.
 
 Proyek ini dibangun dalam **dua repository terpisah**:
-- **`topup-game-backend`**: REST API berbasis **Laravel 12** (PHP 8.2+) yang mengelola autentikasi Sanctum, katalog, pembuatan order, integrasi Midtrans Snap Sandbox, webhook verification, asynchronous fulfillment queue, dan panel API Admin.
-- **`topup-game-frontend`**: Aplikasi web **Next.js 16** (App Router, React 19, TypeScript) untuk storefront pelanggan dan Admin Panel (8 halaman).
+- **`topup-game-backend`**: REST API berbasis **Laravel 12** (PHP 8.2+) yang mengelola autentikasi Sanctum, verifikasi email terantre, katalog (dengan filter caching), pembuatan/kedaluwarsa/pembatalan order, integrasi Midtrans Snap Sandbox, webhook verification, asynchronous fulfillment queue, dan panel API Admin.
+- **`topup-game-frontend`**: Aplikasi web **Next.js 16** (App Router, React 19, TypeScript) untuk storefront **GAMEVO STORE** pelanggan dan **GAMEVO ADMIN** Panel (8 halaman).
 
 **Target & Ruang Lingkup Portfolio:**
 - **Status saat ini:** **`READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`**.
@@ -118,14 +118,14 @@ flowchart LR
 
 ## 5. Customer Features
 
-Antarmuka pelanggan mencakup **11 route Next.js** (`src/app/`) yang berinteraksi dengan endpoint pelanggan di `routes/api.php`:
+Antarmuka pelanggan **GAMEVO STORE** mencakup **12 route Next.js** (`src/app/(customer)/`, auth pages, dan `/verify-email`) yang berinteraksi dengan endpoint pelanggan di `routes/api.php`:
 
-- **Autentikasi & Profil (`/login`, `/register`, `/forgot-password`, `/reset-password`, `/profile`):** Registrasi, login, logout (menghapus active `PersonalAccessToken`), reset password, verifikasi email, edit profil, serta sinkronisasi token lintas tab via `AuthProvider`.
-- **Katalog Game & Produk (`/`, `/games/[slug]`):** Daftar game aktif dengan filter **platform, genre, dan tag**, pencarian, serta detail produk per game berdasarkan tipe produk (`currency`, `membership`, `wallet_balance`) dengan 20 aset thumbnail `.webp` terverifikasi.
+- **Autentikasi, Verifikasi Email, & Profil (`/login`, `/register`, `/verify-email`, `/forgot-password`, `/reset-password`, `/profile`):** Registrasi memicu `VerifyEmailQueuedNotification` (`ShouldQueueAfterCommit`) dengan signed URL backend yang diteruskan ke frontend `/verify-email` (konfirmasi manual tanpa perlu Bearer token), resend verifikasi dengan cooldown `Retry-After`, reset status verifikasi otomatis saat email profil berubah, serta sinkronisasi token dan profil lintas tab via `AuthProvider`.
+- **Storefront Hero, Katalog Game, & Optimasi Navigasi (`/`, `/games/[slug]`):** Identitas visual **`GAMEVO STORE`** (`BrandLogo`) berpadu dengan hero homepage berlatar **animasi 4 baris *Floating Game Logos*** (`50svh` di mobile agar katalog game langsung tampil di layar awal, `calc(100svh - 4rem)` di desktop, tanpa menyentuh area navbar, mendukung `prefers-reduced-motion`). Pengelompokan route `(customer)` dengan persistent `AppShell`, `loading.tsx`, prefetching `GameCard`, dan caching opsi filter katalog backend (`CatalogQueryService::getActiveFilterOptions()`, TTL 300 detik + invalidasi after-commit) mempercepat perpindahan halaman. Daftar game mendukung filter **platform, genre, dan tag**, pencarian, serta 20 aset thumbnail `.webp` terverifikasi.
 - **Input Akun Game & Checkout (`/checkout?game=<slug>&product=<id>`):** Pengisian `game_account_id` (dan `game_server_id` secara kondisional jika `games.requires_server_id = true`).
   - **Catatan Validasi Akun:** Endpoint `POST /api/games/{game}/validate-account` (`OrderService::validateGameAccount()`) masih bersifat **format-only / MVP stub** (menghasilkan username placeholder `Player_` + 4 karakter terakhir), **bukan** verifikasi live ke server publisher game.
-- **Pembuatan Order & Pembayaran Snap Sandbox (`/payment/[orderId]`):** Pembuatan order (`POST /api/orders`) yang mengunci `product_name_snapshot` dan `price_snapshot`, dilanjutkan inisiasi Snap token (`POST /api/payments`) serta popup Midtrans Snap Sandbox (kunci `MidtransSandboxConfig` & validator frontend menolak penggunaan Production atau Server Key).
-- **Riwayat, Detail Order, & Smart Polling (`/orders`, `/orders/[id]`):** Menampilkan pemisahan tegas antara **Status Pembayaran** (`payment_status`) dan **Status Top-Up** (`top_up_status`), timeline progres, serta penanganan edge case (*paid-but-failed*, *late settlement*, *refund after success*). Halaman status transisional menjalankan smart polling otomatis setiap **3 detik** dengan batas maksimum **2 menit** (`order-polling.ts`).
+- **Order Expiration Countdown, Manual Cancel, & Snap Sandbox (`/payment/[orderId]`):** Pembuatan order (`POST /api/orders`) mengunci `product_name_snapshot`, `price_snapshot`, dan `expires_at` dari server; `OrderCountdown` menampilkan sisa waktu pembayaran terpisah dari eligibilitas cancel, tombol `CancelOrderButton` (`POST /api/orders/{order}/cancel`) aktif hanya jika diizinkan backend (`can_cancel`), dan inisiasi Snap Sandbox (`POST /api/payments`) menerapkan `expiry` / `page_expiry` serta `snap_session_expires_at` (kunci `MidtransSandboxConfig` & validator frontend menolak Production atau Server Key).
+- **Riwayat, Detail Order, Late Settlement Notice, & Smart Polling (`/orders`, `/orders/[id]`):** Menampilkan pemisahan tegas antara **Status Pembayaran** (`payment_status`) dan **Status Top-Up** (`top_up_status`), timeline progres, status `cancelled`/`expired`, peringatan persisten bila terdeteksi *late settlement* (`late_settlement_detected`), serta penanganan edge case (*paid-but-failed*, *refund after success*). Halaman status transisional menjalankan smart polling otomatis setiap **3 detik** dengan batas maksimum **2 menit** (`order-polling.ts`).
 - **Transparansi Simulasi Demo:** Helper `isSimulatedTopUp()` memeriksa `is_simulated === true` secara ketat untuk menampilkan badge dan notifikasi **`Simulasi Demo`** hanya pada transaksi simulasi tanpa memunculkan false positive pada data historis maupun non-simulasi.
 
 ---
@@ -139,8 +139,8 @@ Panel Admin dilindungi oleh middleware backend `['auth:sanctum', 'admin', 'throt
 | **Dashboard Analytics** | `/admin` | `GET /dashboard` | Ringkasan order, pendapatan, antrean perlu rekonsiliasi, tren, aktivitas terbaru *(Read-Only)* |
 | **Games Management** | `/admin/games` | `GET`, `POST`, `PUT`/`PATCH`, `PATCH .../status`, `DELETE` | CRUD game, toggle status aktif, proteksi hapus *(Full UI + API)* |
 | **Products Management** | `/admin/products` | `GET`, `POST`, `PUT`/`PATCH`, `PATCH .../status`, `DELETE` | CRUD produk, `product_type`, `base_price`, toggle status *(Full UI + API)* |
-| **Orders Monitoring** | `/admin/orders` | `GET /orders`, `GET /orders/{order}` | Pencarian, filter status/rekonsiliasi/tanggal, detail modal *(Strictly Read-Only)* |
-| **Payments Monitoring** | `/admin/payments` | `GET /payments`, `GET /payments/{payment}` | Monitoring percobaan pembayaran Midtrans & alasan rekonsiliasi *(Strictly Read-Only)* |
+| **Orders Monitoring** | `/admin/orders` | `GET /orders`, `GET /orders/{order}` | Pencarian, filter status (termasuk `cancelled`)/rekonsiliasi/tanggal, detail modal (`expires_at`, `cancelled_at`, `cancellation_reason`, & warning late settlement) *(Strictly Read-Only)* |
+| **Payments Monitoring** | `/admin/payments` | `GET /payments`, `GET /payments/{payment}` | Monitoring percobaan pembayaran Midtrans, `snap_session_expires_at`, & penanda `late_settlement_requires_review` *(Strictly Read-Only)* |
 | **Top-Up Monitoring** | `/admin/top-ups` | `GET /top-ups`, `GET /top-ups/{topUpTransaction}` | Monitoring eksekusi provider, `attempt_count`, metadata simulasi *(Strictly Read-Only)* |
 | **Users Monitoring** | `/admin/users` | `GET /users`, `GET /users/{user}` | Daftar user, verifikasi email, jumlah order, total spending *(Strictly Read-Only)* |
 | **Audit Logs** | `/admin/audit-logs` | `GET /audit-logs` | Jejak aksi admin (actor, aksi, target, before/after metadata) *(Strictly Read-Only)* |
@@ -199,6 +199,7 @@ Keandalan integrasi pembayaran dan fulfillment bertumpu pada pola berikut:
 5. **Safe Recovery (`TopUpRecoveryService` & `topups:recover`):** Hanya mengeksekusi retry atau status inquiry (`SupportsTopUpStatusInquiry`) pada order `PAID` yang memenuhi syarat ketat, melakukan re-check state di bawah lock setelah inquiry selesai, memvalidasi kesesuaian `provider_reference_id`, dan menolak transaksi `REFUNDED` atau status ambigu.
 6. **Refund Race Protection:** `ProcessTopUp` memeriksa `PaymentStatus::REFUNDED` sebelum mengklaim job dan sesudah provider merespons; jika refund terjadi di tengah eksekusi sukses, flag `reconciliation_required = true` dicatat untuk audit manual.
 7. **Provider Abstraction & Mock vs IAK Sandbox:** `TopUpProviderInterface`, `ProvidesTopUpIdentity`, dan `SupportsTopUpStatusInquiry` memisahkan orchestrator dari vendor. Saat ini hanya **`MockTopUpProvider`** yang aktif (mendukung mode `always_success`, `always_pending`, `always_failed`, `random`, serta menyematkan `is_simulated: true` & `environment: 'demo'`). Adapter **`IakTopUpProvider`** beserta callback inbox (`top_up_callback_logs`) dan tools discovery katalog IAK (`iak:price-list`, `iak:catalog-match`) telah dibangun secara terisolasi, **nonaktif secara default (`IAK_ENABLED=false`, `IAK_CALLBACK_ENABLED=false`), dan belum terhubung ke `TopUpProviderManager`**.
+8. **Order Expiration, Customer Cancellation, Snap Session Safety, & Durable Late Settlement:** Kebijakan di `config/orders.php` menetapkan `expires_at` pada order baru (`ORDER_PAYMENT_EXPIRY_MINUTES=15`, minimum clamp `5` menit sesuai syarat Midtrans `page_expiry`/VA), menuliskan `snap_session_expires_at`, memblokir reuse token menjelang kedaluwarsa (`ORDER_SNAP_REUSE_BUFFER_SECONDS=60`), serta memberi masa tenggang (`ORDER_EXPIRE_SNAP_GRACE_SECONDS=120`) sebelum `orders:expire-unpaid` menutup order. `OrderService::cancelOrder()` memakai guard pembatalan ketat di bawah lock, sedangkan webhook settlement setelah order ditutup (`cancelled`/`expired`) mencatat penanda persisten **`late_settlement_requires_review`**, memblokir retry payment baru maupun fulfillment otomatis, serta mengekspos statusnya ke API customer & admin.
 
 ---
 
@@ -218,19 +219,22 @@ Keandalan integrasi pembayaran dan fulfillment bertumpu pada pola berikut:
 | **IAK Callback IP Allowlist & Sandbox Host Guard** | **Implemented & Verified** | `IakSandboxConfig` memaksa host `https://prepaid.iak.dev`, allowlist IP wajib, `TRUSTED_PROXIES` fail-closed, dan nonaktif by default (`IAK_CALLBACK_ENABLED=false`). |
 | **Admin Middleware** | **Implemented & Verified** | `EnsureUserIsAdmin` (`admin` alias di `bootstrap/app.php`) pada seluruh grup route `/api/admin/*`. |
 | **Dedicated Rate Limiting** | **Implemented & Verified** | `AppServiceProvider::configureRateLimiting()`: `register` (5/m), `orders` (10/m), `payments` (10/m), `validate-account` (20/m), `webhooks` (120/m), `catalog` (60/m), `admin` (60/m), `profile` (30/m), `profile-password` (6/m), serta throttle login/password/email. |
+| **Queued Email Verification & CORS `Retry-After`** | **Implemented & Verified** | `User implements MustVerifyEmail`, `VerifyEmailQueuedNotification` (`ShouldQueueAfterCommit`), signed route forwarding ke `/verify-email`, reset verifikasi saat email profil berubah, serta `exposed_headers: ['Retry-After']` di `config/cors.php`. |
+| **Order Expiration, Cancellation, & Snap Session Safety** | **Implemented & Verified** | `config/orders.php`, `orders:expire-unpaid` (`everyMinute()->withoutOverlapping(10)`), `snap_session_expires_at` + grace window, `OrderService::cancelOrder()`, dan penanda persisten `late_settlement_requires_review` (memblokir fulfillment & payment retry). |
+| **Public Catalog Filter Caching** | **Implemented & Verified** | `CatalogQueryService::getActiveFilterOptions()` (TTL 300 detik) dengan invalidasi transaksional after-commit pada mutasi game, produk, dan taxonomy. |
 | **Baseline HTTP Security Headers** | **Implemented & Verified** | `next.config.ts` & `src/lib/security-headers.ts` (`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `X-Frame-Options: DENY`, `Permissions-Policy`) teruji unit test `security-headers.test.ts`. |
 | **Content Security Policy (CSP)** | **Implemented — Partially Verified** | Header aktif masih **`Content-Security-Policy-Report-Only`** (**belum enforced**); uji kompatibilitas browser penuh pada alur Midtrans Snap belum selesai. |
 | **Queue Worker Templates (Supervisor / systemd)** | **Implemented — Partially Verified** | Template tersedia pada `docs/deployment/`, belum diverifikasi pada server produksi Linux. |
-| **Safe Batch Sweep & Automated Backup** | **Designed Only** | Desain di `SAFE_BATCH_SWEEP_DESIGN.md` & `DATABASE_BACKUP_RECOVERY.md`; belum ada runtime task atau cron aktif; restore drill PostgreSQL belum diverifikasi. |
+| **Safe Batch Sweep (`*-stale`) & Automated Backup** | **Designed Only** | Desain di `SAFE_BATCH_SWEEP_DESIGN.md` & `DATABASE_BACKUP_RECOVERY.md`; belum ada runtime `*-stale` sweep atau cron backup; restore drill PostgreSQL belum diverifikasi. |
 | **Live Account Check, Live Vendor Top-Up, Voucher PIN/SN, Midtrans Production** | **Not Implemented** | Berada di luar ruang lingkup portfolio demonstrasi saat ini. |
 
 ---
 
 ## 10. Database Design
 
-Struktur database dikelola oleh **20 file migration** (`database/migrations/`) yang membentuk **25 tabel total**:
+Struktur database dikelola oleh **22 file migration** (`database/migrations/`) yang membentuk **25 tabel total**:
 - **16 Tabel Domain & Operasional:**
-  - Inti: `users`, `games`, `products`, `orders`, `payments`, `top_up_transactions`
+  - Inti: `users`, `games`, `products`, `orders` (ditambah `expires_at`, `cancelled_at`, `cancellation_reason`, serta CHECK status `'cancelled'` dan index `orders_status_expires_at_index`), `payments` (ditambah `snap_session_expires_at`), `top_up_transactions`
   - Taxonomy katalog: `platforms`, `genres`, `tags`, beserta tabel pivot `game_platform`, `game_genre`, `game_tag`
   - Audit, mapping, & log: `admin_audit_logs`, `product_provider_mappings`, `payment_webhook_logs`, `top_up_callback_logs`
 - **9 Tabel Infrastruktur Framework (termasuk `migrations`):** `password_reset_tokens`, `sessions`, `cache`, `cache_locks`, `jobs`, `job_batches`, `failed_jobs`, `personal_access_tokens`, dan `migrations`.
@@ -249,20 +253,16 @@ Untuk diagram relasi dan rincian seluruh kolom/enum, lihat [Database ERD](erd.md
 Berikut adalah bukti pengujian yang terverifikasi pada audit Phase 9.6.1 (tanpa klaim *full code coverage* atau *full browser E2E*):
 
 ### Frontend (`topup-game-frontend`)
-- **Eksekusi Audit Langsung (Phase 9.6.1):**
-  - `pnpm exec tsc --noEmit`: **PASS** (`exit 0`).
-  - `pnpm lint` (ESLint): **PASS** (`exit 0`).
-  - Unit Tests (`node --experimental-strip-types --test` pada **12 test files** di `src/`): **`67` tests, `16` suites — `67` pass, `0` fail, `0` skipped**.
-  - Production build (`pnpm build`): tidak dijalankan ulang selama audit read-only Phase 9.6.1.
-- **GitHub Actions CI (`.github/workflows/ci.yml`):** Menjalankan `pnpm install --frozen-lockfile`, `pnpm exec next typegen`, `pnpm exec tsc --noEmit`, `pnpm lint`, 12 unit test suite `node --test`, dan `pnpm build`. Tidak mencakup React DOM rendering test maupun browser E2E test di CI.
+- **Validasi Terkini & CI Workflow (`.github/workflows/ci.yml`):**
+  - `pnpm exec next typegen`, `pnpm exec tsc --noEmit`, `pnpm lint`, dan `pnpm build` (terverifikasi lokal 21/21 routes setelah perubahan branding/hero).
+  - Unit Tests (`node --experimental-strip-types --test` pada **14 test files** di `src/`): mencakup seluruh **90 unit tests** (termasuk tambahan `email-verification.test.ts` dan `order-expiration-cancellation.test.ts`). Tidak mencakup React DOM component rendering test maupun automated browser E2E test di CI.
 
 ### Backend (`topup-game-backend`)
-- **Inventaris Test Suite:** **41 file test Pest** pada `tests/` dengan dua konfigurasi: SQLite in-memory (`phpunit.xml`) dan PostgreSQL lokal (`phpunit.pgsql.xml`).
-- **Transparansi Audit Phase 9.6.1:** Eksekusi lokal `php vendor/bin/pest` dan `vendor/bin/pint` pada lingkungan sandbox Windows tidak dapat diselesaikan karena keterbatasan izin file/temp sandbox (`is_readable('vendor/autoload.php')` dan permission file handler Pint). Oleh karena itu, laporan ini tidak menyajikan angka pass/fail eksekusi lokal terbaru dan tidak menjumlahkan angka test antar-fase.
+- **Inventaris Test Suite:** **44 file test Pest** pada `tests/` (termasuk tambahan `EmailVerificationTest`, `CatalogFilterCacheTest`, dan `OrderExpirationAndCancellationTest`) dengan dua konfigurasi: SQLite in-memory (`phpunit.xml`) dan PostgreSQL lokal (`phpunit.pgsql.xml`).
 - **GitHub Actions CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** Menjalankan `composer validate --strict`, scoped Pint (`app/Services/Admin`, `app/Http/Controllers/Api/Admin`, `app/Http/Requests/Admin`, `app/Http/Resources/Admin`, `app/Providers/AppServiceProvider.php`, serta test terkait), dan `./vendor/bin/pest` menggunakan **SQLite in-memory**. CI backend tidak menjalankan job PostgreSQL maupun full-repository Pint.
 
 ### Browser Verification
-- Sebagian halaman Admin Panel dan alur dasar telah diverifikasi secara visual pada fase-fase sebelumnya; namun pengujian browser visual/E2E lengkap untuk badge `Simulasi Demo` dan seluruh skenario interaktif Midtrans Snap belum selesai menyeluruh.
+- Verifikasi browser lokal telah dijalankan pada alur E2E email verification via Mailpit (`/verify-email`, cooldown, sinkronisasi lintas tab), UI order expiration countdown & pembatalan manual, serta tampilan responsif hero `GAMEVO STORE` (`FloatingGameLogos`, seamless navbar, zero horizontal overflow). Namun, pengujian browser visual/E2E menyeluruh untuk seluruh variasi skenario interaktif Midtrans Snap dan integrasi CI browser E2E belum tersedia.
 
 ---
 
@@ -271,8 +271,8 @@ Berikut adalah bukti pengujian yang terverifikasi pada audit Phase 9.6.1 (tanpa 
 Lingkungan saat ini dikonfigurasi untuk **demonstrasi lokal**, dengan fondasi dokumentasi operasional untuk deployment di masa mendatang:
 
 - **Demo Setup Lokal:** Berjalan menggunakan `php artisan serve`, `php artisan queue:work database --tries=3 --sleep=3 --timeout=60`, `pnpm dev`, PostgreSQL lokal, dan opsional `ngrok` untuk webhook Midtrans Sandbox ([Demo Runbook](DEMO_RUNBOOK.md)).
-- **Queue Worker Operations:** Mengacu pada `config/queue.php` (`retry_after = 90`) dan `ProcessTopUp` (`timeout = 60`, `tries = 3`); tersedia template Supervisor (`topup-game-worker.conf.example`) dan systemd (`topup-game-worker.service.example`) yang belum diverifikasi di server produksi Linux ([Queue Worker Operations](QUEUE_WORKER_OPERATIONS.md)).
-- **Scheduler & Safe Batch Sweep:** `routes/console.php` belum mendaftarkan scheduled runtime task (`schedule:list` kosong terhadap job operasional), dan perintah batch sweep (`payments:reconcile-stale`, `topups:recover-stale`) baru berupa desain teknis ([Scheduler Operations](SCHEDULER_OPERATIONS.md), [Safe Batch Sweep Design](SAFE_BATCH_SWEEP_DESIGN.md)).
+- **Queue Worker Operations:** Mengacu pada `config/queue.php` (`retry_after = 90`), `ProcessTopUp` (`timeout = 60`, `tries = 3`), dan `VerifyEmailQueuedNotification` (`timeout = 30`, `tries = 3`); tersedia template Supervisor (`topup-game-worker.conf.example`) dan systemd (`topup-game-worker.service.example`) yang belum diverifikasi di server produksi Linux ([Queue Worker Operations](QUEUE_WORKER_OPERATIONS.md)).
+- **Scheduler & Safe Batch Sweep:** `routes/console.php` telah mendaftarkan `orders:expire-unpaid` (`everyMinute()->withoutOverlapping(10)`), sementara perintah batch sweep rekonsiliasi/recovery (`payments:reconcile-stale`, `topups:recover-stale`) baru berupa desain teknis ([Scheduler Operations](SCHEDULER_OPERATIONS.md), [Safe Batch Sweep Design](SAFE_BATCH_SWEEP_DESIGN.md)).
 - **Backup & Recovery:** Prosedur `pg_dump -Fc`, kebijakan retensi, dan restore terisolasi sudah didokumentasikan, namun **automated backup belum aktif** dan **PostgreSQL restore drill belum diverifikasi** ([PostgreSQL Backup & Recovery Runbook](DATABASE_BACKUP_RECOVERY.md)).
 - **CSP & Production Readiness:** CSP masih `Content-Security-Policy-Report-Only`; belum ada penyedia hosting yang dipilih dan **production deployment belum siap**.
 
@@ -322,11 +322,23 @@ Lingkungan saat ini dikonfigurasi untuk **demonstrasi lokal**, dengan fondasi do
 - **Implemented Solution:** `MockTopUpProvider` menyertakan `is_simulated: true` dan `environment: 'demo'`; resource API (`OrderResource`, `AdminOrderResource`, `AdminTopUpResource`) meneruskannya secara terkontrol, dan frontend (`isSimulatedTopUp()`) menampilkan badge `Simulasi Demo` serta peringatan tanpa klaim PIN/SN Steam Wallet.
 - **Remaining Limitation:** Verifikasi visual live browser khusus untuk seluruh variasi badge baru ini belum dijalankan menyeluruh.
 
+### 8. Order Expiration, Snap Session Lifecycle, & Durable Late Settlement
+- **Problem:** Order yang ditinggalkan tanpa bayar akan menggantung selamanya, namun menutup order secara naif saat pengguna baru membuka popup Midtrans Snap dapat memicu pembayaran terlambat (*late settlement*) setelah order ditutup lokal.
+- **Engineering Approach:** Menyimpan batas waktu otoritatif di server, menyinkronkan deadline eksternal sesi Snap (`snap_session_expires_at`), memberi masa tenggang sebelum auto-expiration, dan memisahkan *countdown* UI dari aturan pembatalan manual.
+- **Implemented Solution:** `config/orders.php` mengatur `expires_at` (`ORDER_PAYMENT_EXPIRY_MINUTES`), buffer reuse (`ORDER_SNAP_REUSE_BUFFER_SECONDS`), serta masa tenggang (`ORDER_EXPIRE_SNAP_GRACE_SECONDS`) untuk `orders:expire-unpaid`. Pembatalan manual (`POST /api/orders/{order}/cancel`) diblokir apabila `Payment::blocksOrderCancellation()` mendeteksi sesi pembayaran aktif/memblokir, sementara webhook settlement yang datang setelah `cancelled`/`expired` mencatat penanda persisten `late_settlement_requires_review` tanpa pernah memicu fulfillment atau mengizinkan payment retry.
+- **Remaining Limitation:** Pada demo lokal tanpa daemon cron OS, `orders:expire-unpaid` dijalankan manual sesuai kebutuhan atau via cron host di environment target.
+
+### 9. Queued Email Verification & Cross-Tab State Synchronization
+- **Problem:** Pengiriman email SMTP tidak boleh memblokir response HTTP registrasi/update profil, dan pengguna di browser lain/tab berbeda bisa membuka tautan signed URL tanpa token Sanctum aktif.
+- **Engineering Approach:** Mengantrekan notifikasi setelah commit DB dan membuat endpoint verifikasi backend dapat diakses langsung melalui signed URL tanpa mewajibkan sesi/Bearer token, disertai fallback UX aman di frontend.
+- **Implemented Solution:** `VerifyEmailQueuedNotification` (`ShouldQueueAfterCommit`) dijalankan worker queue, endpoint `/api/email/verify/{id}/{hash}` memvalidasi signature Laravel dan meneruskan hasilnya ke frontend `/verify-email` dengan konfirmasi manual, `config/cors.php` mengekspos `Retry-After` untuk cooldown resend, dan `AuthProvider` menyinkronkan perubahan status verifikasi lintas tab.
+- **Remaining Limitation:** Pengiriman ke inbox eksternal nyata di luar Mailpit membutuhkan konfigurasi SMTP provider produksi/sandbox yang valid (mis. Gmail/Brevo).
+
 ---
 
 ## 14. Project Achievements
 
-Seluruh pencapaian berikut merujuk pada commit aktual di branch `develop` (contoh hash representatif per kelompok, bukan daftar lengkap 84 backend / 45 frontend commits):
+Seluruh pencapaian berikut merujuk pada commit aktual di branch `develop` (contoh hash representatif per kelompok, bukan daftar lengkap 91 backend / 53 frontend commits):
 
 1. **Core Application:** Fondasi Laravel + Sanctum + katalog + order + UI Next.js (`1a8a4c4`, `77126a0`, `f7e1b91`, `9676fc9`, `174bfa0`, `8d1e495`), taxonomy katalog & 20 thumbnail resmi (`473df1d`, `1081672`, `053cc2e`), serta 8 modul Admin Panel (`b4fe207`, `c9e7084`, `58876ee`, `760a658`, `7ba6481`).
 2. **Payment Integrity:** Integrasi Midtrans Snap Sandbox & webhook (`63b15ee`), hardening Snap retry idempotency & deadlock (`d963e4c`, `70b194b`, `47c5f60`), refund & late-settlement guard (`3895900`, `b66e075`, `9a91810`), dan validasi key Sandbox (`10645d9`, `f063303`).
@@ -336,7 +348,11 @@ Seluruh pencapaian berikut merujuk pada commit aktual di branch `develop` (conto
 6. **Admin Provider Mapping:** Schema, service, form validation, audit logging, dan API backend `product_provider_mappings` (`3aa779e`, `1bbc671`).
 7. **CI/CD:** Workflow GitHub Actions validation untuk backend (`b549857`) dan frontend (`be4aec0`, `c9f4fb9`).
 8. **Deployment Readiness:** Dokumentasi dan template Supervisor/systemd, Scheduler Operations, Safe Batch Sweep Design, serta PostgreSQL Backup & Recovery Runbook (`3cf2f59`, `74a53d7`).
-9. **Documentation & Handover:** Penyusunan README baru, Demo Runbook, penyelarasan ERD 20 migration, dokumentasi historis MVP, dan dokumen handover ini (`e499c59`, `b68bef9`, `3a89ede`, `e43a47e`, `dc1b87f`, `6383c0b`).
+9. **Documentation & Handover:** Penyusunan README baru, Demo Runbook, penyelarasan ERD, dokumentasi historis MVP, dan dokumen handover ini (`e499c59`, `b68bef9`, `3a89ede`, `e43a47e`, `fad3699`, `dc1b87f`, `6383c0b`).
+10. **Queued Email Verification & Rate-Limit Header:** Implementasi `MustVerifyEmail`, `VerifyEmailQueuedNotification`, signed verification UI `/verify-email`, pengujian Mailpit E2E, CI test inclusion, dan ekspos header `Retry-After` via CORS (`4fb1b4b`, `b21998b`, `5da177c`, `628b1dd`).
+11. **Performance Optimization:** Optimasi navigasi storefront `(customer)` route group, `GameCard` prefetching, tuning TanStack Query, serta backend public catalog filter caching 300 detik + after-commit invalidation (`0c5ca64`, `76177c5`).
+12. **Order Expiration, Cancellation, & Lifecycle Hardening:** Kebijakan deadline order (`expires_at`), pembatalan manual customer, `orders:expire-unpaid`, keamanan `snap_session_expires_at`, penanda persisten `late_settlement_requires_review`, dan penyelarasan UI countdown (`30ef439`, `97dab6d`, `e1e20d5`, `fa9ad77`, `28f1f1c`, `496eb3b`).
+13. **GAMEVO STORE Rebrand & Hero UI:** Identitas visual **GAMEVO STORE** / **GAMEVO ADMIN** (`BrandLogo`, `gamevo-mark.svg`, `icon.svg`) dan animasi 4 baris *Floating Game Logos* (`FloatingGameLogos`, transisi navbar scroll, `50svh` hero mobile, penyatuan warna dengan latar global) (`d9634f2`, `04ed441`).
 
 ---
 
@@ -349,7 +365,7 @@ Seluruh pencapaian berikut merujuk pada commit aktual di branch `develop` (conto
 5. **Game account validation masih stub** — `OrderService::validateGameAccount()` hanya validasi format dan username placeholder.
 6. **Steam Wallet tanpa secure PIN/SN delivery** — produk voucher tidak menghasilkan atau mengirim kode voucher nyata.
 7. **Admin Provider Mapping belum memiliki frontend UI** — manajemen baru tersedia lewat backend API `/api/admin/provider-mappings`.
-8. **Scheduler & batch sweep belum aktif** — `routes/console.php` tidak mendefinisikan job terjadwal dan batch sweep baru berupa desain.
+8. **Batch sweep (`*-stale`) belum diimplementasikan & cron lokal tidak daemon** — `routes/console.php` menjadwalkan `orders:expire-unpaid`, tetapi pada demo lokal cron OS belum diaktifkan terus-menerus dan perintah batch sweep `payments:reconcile-stale` / `topups:recover-stale` masih berupa desain.
 9. **Automated backup belum aktif** — belum ada jadwal cron backup otomatis.
 10. **PostgreSQL restore drill belum dilakukan** — prosedur terdokumentasi tetapi belum diuji eksekusi ke server database terpisah.
 11. **CSP masih `Content-Security-Policy-Report-Only`** — belum diaktifkan ke mode enforcing.
@@ -438,7 +454,7 @@ Path workspace: `topup-game-backend/` (branch `develop`)
 
 - [Project README & Setup Guide](../README.md)
 - [Demo & Operational Runbook](DEMO_RUNBOOK.md)
-- [Database ERD (20 Migration, 25 Tabel)](erd.md)
+- [Database ERD (22 Migration, 25 Tabel)](erd.md)
 - [Queue Worker Operations](QUEUE_WORKER_OPERATIONS.md)
 - [Scheduler Operations](SCHEDULER_OPERATIONS.md)
 - [Safe Batch Sweep Design](SAFE_BATCH_SWEEP_DESIGN.md)
@@ -450,10 +466,11 @@ Path workspace: `topup-game-backend/` (branch `develop`)
 
 ### Frontend Repository (`topup-game-frontend`)
 Path workspace: `topup-game-frontend/` (branch `develop`, repository terpisah):
-- `topup-game-frontend/README.md` — Ringkasan stack Next.js 16, arsitektur feature-based, instalasi lokal, daftar 19 route, CI workflow, dan keterbatasan frontend.
-- `topup-game-frontend/docs/frontend-requirements.md` — Spesifikasi historis MVP frontend beserta *Current Implementation Alignment* (`/checkout`, 8 halaman Admin, polling 3 detik/2 menit, Sanctum `localStorage` token, `is_simulated`, CSP Report-Only).
+- `topup-game-frontend/README.md` — Ringkasan stack Next.js 16, arsitektur feature-based, instalasi lokal, daftar 20 route, CI workflow, dan keterbatasan frontend.
+- `topup-game-frontend/docs/frontend-requirements.md` — Spesifikasi historis MVP frontend beserta *Current Implementation Alignment* (`/checkout`, `/verify-email`, 8 halaman Admin, polling 3 detik/2 menit, Sanctum `localStorage` token, countdown & manual cancel, `is_simulated`, CSP Report-Only).
 - `topup-game-frontend/docs/design.md` — Panduan desain UI/UX, copywriting, dan batasan visual.
 - `topup-game-frontend/public/images/games/SOURCES.md` — Atribusi sumber resmi 20 aset thumbnail katalog `.webp`.
+- `topup-game-frontend/public/images/hero-logos/SOURCES.md` — Atribusi sumber resmi 11 aset logo SVG/PNG animasi hero `FloatingGameLogos`.
 
 ---
 

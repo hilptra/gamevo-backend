@@ -162,9 +162,9 @@ flowchart TD
     F -- Tidak --> H[Selesai, hanya monitoring]
 ```
 
-> **Catatan Implementasi Aktual (Admin Panel):**
+> **Catatan Implementasi Aktual (Admin Panel & Operasional):**
 > - Frontend Admin Panel telah mengimplementasikan **8 halaman** (`/admin`, `/admin/games`, `/admin/products`, `/admin/orders`, `/admin/payments`, `/admin/top-ups`, `/admin/users`, `/admin/audit-logs`).
-> - Seluruh endpoint Admin untuk Orders, Payments, Top-Ups, Users, dan Audit Logs di backend bersifat **strictly read-only** (tanpa tombol blind retry di UI). Penanganan transaksi bermasalah dilakukan secara aman lewat Artisan CLI (`php artisan payments:reconcile` dan `php artisan topups:recover`).
+> - Seluruh endpoint Admin untuk Orders, Payments, Top-Ups, Users, dan Audit Logs di backend bersifat **strictly read-only** (tanpa tombol blind retry di UI). Penanganan transaksi bermasalah dilakukan secara aman lewat Artisan CLI (`php artisan payments:reconcile`, `php artisan topups:recover`, dan `php artisan orders:expire-unpaid`).
 
 ---
 
@@ -177,7 +177,7 @@ flowchart TD
 | Register/Login | `POST /api/auth/register`, `POST /api/auth/login` | Mengembalikan Sanctum Bearer token (plus `POST /api/auth/logout`, forgot/reset password, verifikasi email) |
 | Lihat game & produk | `GET /api/games`, `GET /api/games/{slug}`, `GET /api/products` | Endpoint detail game menggunakan parameter **`{slug}`** |
 | Validasi akun | `POST /api/games/{game}/validate-account` | Dilindungi `auth:sanctum`; `{game}` numerik; saat ini format-only / MVP stub |
-| Buat & lihat order | `POST /api/orders`, `GET /api/orders`, `GET /api/orders/{order}` | Dilindungi `auth:sanctum` + policy pemilik order |
+| Buat & lihat order | `POST /api/orders`, `GET /api/orders`, `GET /api/orders/{order}`, `POST /api/orders/{order}/cancel` | Dilindungi `auth:sanctum` + policy pemilik order, `expires_at` otomatis, serta pembatalan manual terproteksi |
 | Inisiasi pembayaran | `POST /api/payments` | Mengembalikan Snap token Midtrans Sandbox (idempoten untuk token aktif/in-flight) |
 | Webhook pembayaran | `POST /api/webhooks/payment` | Webhook server-to-server Midtrans Sandbox |
 

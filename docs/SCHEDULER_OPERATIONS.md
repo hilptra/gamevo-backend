@@ -27,11 +27,17 @@ cd <app_path>
 <php_binary> artisan schedule:list
 ```
 
-Saat ini **`schedule:list` tidak mendaftarkan task terjadwal** (`No scheduled tasks have been defined`) karena dua command operasional yang tersedia bersifat **single-record manual operator commands**:
+Saat ini `routes/console.php` mendaftarkan **satu task terjadwal aktif**:
+
+| Command | Frekuensi | Concurrency Control | Sumber Konfigurasi |
+|---|---|---|---|
+| `orders:expire-unpaid` | `everyMinute()` (`* * * * *`) | `withoutOverlapping(10)` | `ExpireUnpaidOrdersCommand`, `config/orders.php` (`ORDER_EXPIRE_BATCH_SIZE=100`, `--batch-size=`) |
+
+Sementara itu, dua command operasional lain tetap bersifat **single-record manual operator commands**:
 - `payments:reconcile {--payment=} {--order=}` — wajib menerima ID payment atau `midtrans_order_id`; secara sengaja menolak eksekusi massal tanpa target.
 - `topups:recover {--order=}` — wajib menerima `order_number`; secara sengaja menolak eksekusi massal tanpa target.
 
-**Kebijakan Operasional:** Jangan menjadwalkan `payments:reconcile` atau `topups:recover` tanpa parameter pada `routes/console.php` karena eksekusi tanpa target akan selalu gagal (`exit code 1`). Spesifikasi batch automation yang aman didokumentasikan secara terpisah pada [SAFE_BATCH_SWEEP_DESIGN.md](SAFE_BATCH_SWEEP_DESIGN.md).
+**Kebijakan Operasional:** Jangan menjadwalkan `payments:reconcile` atau `topups:recover` tanpa parameter pada `routes/console.php` karena eksekusi tanpa target akan selalu gagal (`exit code 1`). Spesifikasi batch automation lanjutan (`payments:reconcile-stale` & `topups:recover-stale`) tetap didokumentasikan secara terpisah pada [SAFE_BATCH_SWEEP_DESIGN.md](SAFE_BATCH_SWEEP_DESIGN.md) (*belum diimplementasikan*).
 
 ---
 
