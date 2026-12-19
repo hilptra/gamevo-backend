@@ -162,7 +162,7 @@ class OrderService
                 );
             }
 
-            $blockReason = $this->evaluateExpirationBlockReason($lockedOrder, $lockedPayments, $lockedTopUp);
+            $blockReason = $this->evaluateCancellationBlockReason($lockedOrder, $lockedPayments, $lockedTopUp);
             if ($blockReason !== null) {
                 throw new OrderCancellationException($blockReason);
             }
@@ -335,6 +335,10 @@ class OrderService
         }
 
         foreach ($lockedPayments as $lockedPayment) {
+            if ($lockedPayment->hasLateSettlementReconciliationRequired()) {
+                return 'Pembayaran pesanan ditandai memerlukan rekonsiliasi late settlement.';
+            }
+
             if ($lockedPayment->status === PaymentStatus::PAID) {
                 return 'Pesanan yang pembayarannya sudah lunas tidak dapat dibatalkan.';
             }

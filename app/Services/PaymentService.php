@@ -68,6 +68,12 @@ class PaymentService
                     ]);
                 }
 
+                if ($lockedPayments->contains(fn (Payment $payment): bool => $payment->hasLateSettlementReconciliationRequired())) {
+                    throw ValidationException::withMessages([
+                        'order_id' => ['Pesanan ini memiliki indikasi pembayaran yang memerlukan peninjauan manual dan tidak dapat dibayar ulang. Silakan hubungi tim dukungan.'],
+                    ]);
+                }
+
                 /** @var Payment|null $activePayment */
                 $activePayment = $lockedPayments
                     ->sortByDesc('attempt_number')

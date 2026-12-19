@@ -15,6 +15,7 @@ use App\Services\OrderService;
 use App\Services\PaymentReconciliationService;
 use App\Services\PaymentService;
 use App\Services\PaymentWebhookService;
+use App\Services\TopUp\TopUpProviderInterface;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -1851,4 +1852,234 @@ it('Phase 10.9.2.1 F-06 webhook expire pada order legacy expires_at null mempert
         ->and($legacyOrder->fresh()->cancellation_reason)->toBeNull();
 
     Queue::assertNothingPushed();
+});
+
+it('Phase 10.9.3 GAP-1 cancelOrder memakai evaluateCancellationBlockReason untuk FAILED bertoken dan PENDING lewat grace period', function () {
+    $now = Carbon::parse('2026-12-19 10:00:00', config('app.timezone'));
+    Carbon::setTestNow($now);
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(25000);
+
+    // 1. FAILED payment with non-empty snap_token must fail-closed on cancellation with "dibatalkan" copy
+    $failedWithTokenOrder = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => $now->copy()->addMinutes(10),
+    ]);
+    Payment::create([
+        'order_id' => $failedWithTokenOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $failedWithTokenOrder->order_number,
+        'snap_token' => 'failed-attempt-token-still-present',
+        'amount' => 25000,
+        'status' => PaymentStatus::FAILED,
+        'provider_status' => 'gateway_error',
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$failedWithTokenOrder->id}")
+        ->assertOk()
+        ->assertJsonPath('data.can_cancel', false);
+
+    $cancelFailedRes = $this->actingAs($user, 'sanctum')
+        ->postJson("/api/orders/{$failedWithTokenOrder->id}/cancel")
+        ->assertStatus(409);
+
+    expect((string) $cancelFailedRes->json('message'))
+        ->not->toContain('dikedaluwarsakan')
+        ->and($failedWithTokenOrder->fresh()->status)->toBe('pending');
+
+    // 2. PENDING payment whose snap_session_expires_at + grace already elapsed still cannot be manually cancelled
+    $pendingPastGraceOrder = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => $now->copy()->addMinutes(10),
+    ]);
+    Payment::create([
+        'order_id' => $pendingPastGraceOrder->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $pendingPastGraceOrder->order_number,
+        'snap_token' => 'pending-session-past-grace',
+        'snap_session_expires_at' => $now->copy()->subMinutes(10),
+        'amount' => 25000,
+        'status' => PaymentStatus::PENDING,
+        'provider_status' => 'pending',
+    ]);
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$pendingPastGraceOrder->id}")
+        ->assertOk()
+        ->assertJsonPath('data.can_cancel', false);
+
+    $cancelPendingRes = $this->actingAs($user, 'sanctum')
+        ->postJson("/api/orders/{$pendingPastGraceOrder->id}/cancel")
+        ->assertStatus(409);
+
+    expect((string) $cancelPendingRes->json('message'))
+        ->not->toContain('dikedaluwarsakan')
+        ->and($pendingPastGraceOrder->fresh()->status)->toBe('pending');
+});
+
+it('Phase 10.9.3 GAP-2 menolak retry pembayaran baru dan pembatalan pada order pending yang memiliki marker late_settlement_requires_review', function () {
+    Queue::fake();
+    $now = Carbon::parse('2026-12-19 10:15:00', config('app.timezone'));
+    Carbon::setTestNow($now);
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(30000);
+    $order = makePhase108Order($user, $product, [
+        'status' => 'pending',
+        'expires_at' => $now->copy()->addMinutes(10),
+    ]);
+    Payment::create([
+        'order_id' => $order->id,
+        'attempt_number' => 1,
+        'midtrans_order_id' => $order->order_number,
+        'amount' => 30000,
+        'status' => PaymentStatus::EXPIRED,
+        'provider_status' => Payment::PROVIDER_STATUS_LATE_SETTLEMENT,
+    ]);
+
+    $this->mock(MidtransSnapClient::class, function ($mock) {
+        $mock->shouldNotReceive('getSnapToken');
+    });
+
+    $this->actingAs($user, 'sanctum')
+        ->getJson("/api/orders/{$order->id}")
+        ->assertOk()
+        ->assertJsonPath('data.can_cancel', false)
+        ->assertJsonPath('data.late_settlement_detected', true);
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $order->id])
+        ->assertStatus(422)
+        ->assertJsonValidationErrors(['order_id']);
+
+    $this->actingAs($user, 'sanctum')
+        ->postJson("/api/orders/{$order->id}/cancel")
+        ->assertStatus(409);
+
+    expect(Payment::where('order_id', $order->id)->count())->toBe(1)
+        ->and($order->fresh()->status)->toBe('pending');
+
+    Queue::assertNothingPushed();
+});
+
+it('Phase 10.9.3 E2E full lifecycle order -> snap -> settlement -> late expire -> refund race during fulfillment -> reconciliation idempotent', function () {
+    Queue::fake();
+    config(['services.midtrans.server_key' => 'SB-Mid-server-e2e-test']);
+
+    $now = Carbon::parse('2026-12-19 11:00:00', config('app.timezone'));
+    Carbon::setTestNow($now);
+
+    $user = User::factory()->create();
+    $product = makePhase108Product(45000);
+
+    // B1: Create order via API -> server computes expires_at
+    $createOrderRes = $this->actingAs($user, 'sanctum')
+        ->postJson('/api/orders', [
+            'game_id' => $product->game_id,
+            'product_id' => $product->id,
+            'game_account_id' => '987654321',
+        ])
+        ->assertStatus(201);
+
+    $order = Order::findOrFail((int) $createOrderRes->json('data.id'));
+    expect($order->status)->toBe('pending')
+        ->and($order->expires_at)->not->toBeNull();
+
+    // B1: Create first Snap payment -> anchored before HTTP call and <= order expires_at
+    $capturedExpiryDuration = null;
+    $this->mock(MidtransSnapClient::class, function ($mock) use (&$capturedExpiryDuration) {
+        $mock->shouldReceive('getSnapToken')
+            ->once()
+            ->withArgs(function (array $params) use (&$capturedExpiryDuration): bool {
+                $capturedExpiryDuration = $params['expiry']['duration'] ?? null;
+
+                return true;
+            })
+            ->andReturn('e2e-snap-token-1');
+
+        $mock->shouldNotReceive('getTransactionStatus');
+    });
+
+    $paymentRes = $this->actingAs($user, 'sanctum')
+        ->postJson('/api/payments', ['order_id' => $order->id])
+        ->assertStatus(201)
+        ->assertJsonPath('data.snap_token', 'e2e-snap-token-1');
+
+    $payment = Payment::findOrFail((int) $paymentRes->json('data.payment.id'));
+    expect($capturedExpiryDuration)->toBeGreaterThanOrEqual(5)
+        ->and($payment->snap_session_expires_at)->not->toBeNull()
+        ->and($payment->snap_session_expires_at->lte($order->expires_at))->toBeTrue();
+
+    // B2: Valid settlement webhook -> PAID + order paid + ProcessTopUp dispatched afterCommit
+    $sign = static fn (string $orderId, string $grossAmount): string => hash('sha512', $orderId.'200'.$grossAmount.'SB-Mid-server-e2e-test');
+    $settlementPayload = [
+        'order_id' => $payment->midtrans_order_id,
+        'status_code' => '200',
+        'gross_amount' => '45000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'settlement',
+        'transaction_id' => 'mid-e2e-tx-1',
+        'payment_type' => 'qris',
+        'signature_key' => $sign($payment->midtrans_order_id, '45000.00'),
+    ];
+
+    $this->postJson('/api/webhooks/payment', $settlementPayload)->assertOk();
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe('paid');
+    Queue::assertPushed(ProcessTopUp::class, 1);
+
+    // B2: Duplicate settlement and late expire webhooks cannot duplicate dispatch or downgrade PAID
+    $this->postJson('/api/webhooks/payment', $settlementPayload)->assertOk();
+    $this->postJson('/api/webhooks/payment', [
+        'order_id' => $payment->midtrans_order_id,
+        'status_code' => '200',
+        'gross_amount' => '45000.00',
+        'currency' => 'IDR',
+        'transaction_status' => 'expire',
+        'transaction_id' => 'mid-e2e-tx-1',
+        'payment_type' => 'qris',
+        'signature_key' => $sign($payment->midtrans_order_id, '45000.00'),
+    ])->assertOk();
+    Queue::assertPushed(ProcessTopUp::class, 1);
+    expect($payment->fresh()->status)->toBe(PaymentStatus::PAID)
+        ->and($order->fresh()->status)->toBe('paid');
+
+    // B7: Refund webhook arrives mid-flight during ProcessTopUp::handle() provider call
+    $provider = Mockery::mock(TopUpProviderInterface::class);
+    $provider->shouldReceive('process')
+        ->once()
+        ->andReturnUsing(function () use ($payment, $sign): array {
+            $this->postJson('/api/webhooks/payment', [
+                'order_id' => $payment->midtrans_order_id,
+                'status_code' => '200',
+                'gross_amount' => '45000.00',
+                'currency' => 'IDR',
+                'transaction_status' => 'refund',
+                'transaction_id' => 'mid-e2e-tx-1',
+                'payment_type' => 'qris',
+                'signature_key' => $sign($payment->midtrans_order_id, '45000.00'),
+            ])->assertOk();
+
+            return [
+                'status' => 'success',
+                'provider_reference_id' => 'MOCK-E2E-1',
+                'response_payload' => ['provider' => 'mock', 'is_simulated' => true],
+            ];
+        });
+
+    (new ProcessTopUp($order->fresh()))->handle($provider);
+
+    $topUp = TopUpTransaction::where('order_id', $order->id)->firstOrFail();
+    expect($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED)
+        ->and($topUp->reconciliation_required)->toBeTrue()
+        ->and($topUp->status)->toBe('success');
+
+    // B7: Subsequent reconciliation returns already_reconciled without calling gateway or re-dispatching fulfillment
+    $reconResult = app(PaymentReconciliationService::class)->reconcile(paymentId: $payment->id);
+    expect($reconResult['outcome'])->toBe('already_reconciled')
+        ->and($payment->fresh()->status)->toBe(PaymentStatus::REFUNDED);
+
+    Queue::assertPushed(ProcessTopUp::class, 1);
 });
