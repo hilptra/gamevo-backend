@@ -22,12 +22,18 @@
         <env name="APP_MAINTENANCE_DRIVER" value="file"/>
         <env name="BCRYPT_ROUNDS" value="4"/>
         <env name="CACHE_STORE" value="array"/>
-        <!-- <env name="DB_CONNECTION" value="sqlite"/> -->
-        <!-- <env name="DB_DATABASE" value=":memory:"/> -->
+        <env name="DB_CONNECTION" value="sqlite" force="true"/>
+        <env name="DB_DATABASE" value=":memory:" force="true"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="SESSION_DRIVER" value="array"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
+        <env name="TOPUP_PROVIDER" value="mock"/>
+        <env name="TOPUP_MOCK_MODE" value="always_success"/>
+        <env name="MIDTRANS_SERVER_KEY" value="SB-Mid-server-testing" force="true"/>
+        <env name="MIDTRANS_SIGNATURE_KEY" value="" force="true"/>
+        <env name="MIDTRANS_IS_PRODUCTION" value="false" force="true"/>
+        <env name="TRUSTED_PROXIES" value="" force="true"/>
     </php>
 </phpunit>

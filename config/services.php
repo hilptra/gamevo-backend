@@ -35,4 +35,33 @@ return [
         ],
     ],
 
+    'midtrans' => [
+        'server_key' => env('MIDTRANS_SERVER_KEY'),
+        'client_key' => env('MIDTRANS_CLIENT_KEY'),
+        'signature_key' => env('MIDTRANS_SIGNATURE_KEY'),
+        'is_production' => env('MIDTRANS_IS_PRODUCTION', false),
+    ],
+
+    'topup' => [
+        'provider' => env('TOPUP_PROVIDER', 'mock'),
+        'mock_mode' => env('TOPUP_MOCK_MODE', 'always_success'),
+    ],
+
+    'iak' => [
+        'enabled' => filter_var(env('IAK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'is_production' => filter_var(env('IAK_IS_PRODUCTION', false), FILTER_VALIDATE_BOOLEAN),
+        'base_url' => env('IAK_BASE_URL', 'https://prepaid.iak.dev'),
+        'username' => env('IAK_USERNAME'),
+        'api_key' => env('IAK_API_KEY'),
+        'connect_timeout' => (int) env('IAK_CONNECT_TIMEOUT', 10),
+        'timeout' => (int) env('IAK_TIMEOUT', 30),
+        'callback' => [
+            'enabled' => filter_var(env('IAK_CALLBACK_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+            'allowed_ips' => array_values(array_filter(array_map(
+                'trim',
+                explode(',', (string) env('IAK_CALLBACK_ALLOWED_IPS', '13.250.70.112'))
+            ))),
+        ],
+    ],
+
 ];

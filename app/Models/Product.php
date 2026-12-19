@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Enums\ProductType;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -16,6 +17,7 @@ class Product extends Model
         'name',
         'price',
         'base_price',
+        'product_type',
         'is_active',
         'sort_order',
     ];
@@ -23,6 +25,7 @@ class Product extends Model
     protected $casts = [
         'price' => 'decimal:2',
         'base_price' => 'decimal:2',
+        'product_type' => ProductType::class,
         'is_active' => 'boolean',
         'sort_order' => 'integer',
     ];
@@ -35,5 +38,10 @@ class Product extends Model
     public function orders(): HasMany
     {
         return $this->hasMany(Order::class);
+    }
+
+    public function providerMappings(): HasMany
+    {
+        return $this->hasMany(ProductProviderMapping::class);
     }
 }

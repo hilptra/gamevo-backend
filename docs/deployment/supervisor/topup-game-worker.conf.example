@@ -1,0 +1,19 @@
+; Supervisor configuration template for TopUp Game Laravel Queue Worker.
+; Copy to /etc/supervisor/conf.d/topup-game-worker.conf and replace all <placeholders>.
+; Do NOT run systemd topup-game-worker.service simultaneously for the same worker.
+
+[program:topup-game-worker]
+process_name=%(program_name)s_%(process_num)02d
+command=<php_binary> <app_path>/artisan queue:work database --sleep=3 --tries=3 --timeout=60 --max-time=3600 --max-jobs=1000
+directory=<app_path>
+user=<deploy_user>
+numprocs=1
+autostart=true
+autorestart=true
+stopasgroup=true
+killasgroup=true
+stopwaitsecs=75
+redirect_stderr=true
+stdout_logfile=<app_path>/storage/logs/worker.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=5

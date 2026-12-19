@@ -1,5 +1,13 @@
 # User Flow
 
+> **DOCUMENT STATUS: HISTORICAL USER FLOW — UPDATED WITH IMPLEMENTATION NOTES**
+>
+> - Diagram alur di bawah dipertahankan sebagai catatan historis desain MVP.
+> - Pada beberapa bagian ditambahkan **Catatan Implementasi Aktual** agar selaras dengan kode terkini (`routes/api.php`, services, dan frontend Next.js), serta untuk meluruskan detail MVP yang telah berubah.
+> - Target status portfolio: **`READY FOR PORTFOLIO DEMONSTRATION WITH LIMITATIONS`**. Lihat [README Backend](../README.md), [ERD Aktual](erd.md), dan [Demo Runbook](DEMO_RUNBOOK.md).
+
+---
+
 Dokumen ini menjelaskan alur penggunaan sistem dari sisi customer dan
 admin, untuk dijadikan acuan saat membangun UI (web & mobile) maupun
 endpoint API di backend.
@@ -23,9 +31,9 @@ flowchart TD
     I --> K
 ```
 
-**Catatan implementasi:**
-- Web (Next.js): token disimpan di cookie httpOnly atau memory + refresh strategy.
-- Mobile (Flutter): token disimpan lewat Flutter Secure Storage.
+**Catatan Implementasi Aktual:**
+- **Web (Next.js):** Menggunakan **Laravel Sanctum Personal Access Token (Bearer token)** yang disimpan di `localStorage` dengan key `'token'` (`src/lib/token-storage.ts`), disisipkan pada setiap request via Axios interceptor (`Authorization: Bearer <token>`), dan disinkronkan lintas tab oleh `AuthProvider`. Implementasi aktual **tidak** menggunakan cookie `httpOnly` maupun refresh token terpisah.
+- **Mobile (Flutter):** Tidak diimplementasikan pada proyek portofolio web-only saat ini.
 
 ---
 
@@ -51,13 +59,11 @@ flowchart TD
     N --> O[Redirect ke halaman pembayaran Midtrans]
 ```
 
-**Catatan:**
-- Validasi akun game di MVP bersifat dummy (tidak benar-benar mengecek
-  ke server game), tapi tetap melalui endpoint terpisah agar strukturnya
-  siap diisi validasi asli di kemudian hari.
-- Harga yang ditampilkan di layar konfirmasi harus sama dengan
-  `price_snapshot` yang nanti disimpan di order — jangan ambil ulang dari
-  `products.price` setelah order dibuat.
+**Catatan & Implementasi Aktual:**
+- Validasi akun game (`POST /api/games/{game}/validate-account` dengan parameter numerik `{game}`, dilindungi `auth:sanctum`) saat ini masih bersifat **format-only / MVP stub** (`OrderService::validateGameAccount()` mengembalikan placeholder `Player_` + 4 karakter terakhir), bukan verifikasi live ke server publisher game.
+- Endpoint detail game publik menggunakan parameter **`{slug}`** (`GET /api/games/{slug}`), bukan ID numerik; sedangkan daftar produk dapat diakses melalui `GET /api/games/{slug}` atau `GET /api/products`.
+- Pada frontend Next.js, route checkout aktual adalah **`/checkout`** (menggunakan query parameter `?game=<slug>&product=<id>`), bukan `/checkout/[productId]`.
+- Harga yang ditampilkan di layar konfirmasi harus sama dengan `price_snapshot` yang disimpan di tabel `orders` — tidak mengikuti perubahan `products.price` setelah order dibuat.
 
 ---
 
@@ -82,12 +88,12 @@ flowchart TD
     N --> P[Dispatch job top-up ke queue]
 ```
 
-**Catatan:**
-- Langkah G–H adalah mekanisme idempotency — krusial karena Midtrans bisa
-  mengirim webhook yang sama lebih dari sekali.
-- Customer di sisi client (web/mobile) melakukan polling atau menerima
-  update status order setelah kembali dari halaman pembayaran, bukan
-  menunggu webhook secara langsung (webhook adalah proses server-to-server).
+**Catatan & Implementasi Aktual:**
+- Entitas **`Order`**, **`Payment`**, dan **`TopUpTransaction`** dipisahkan secara tegas dengan urutan database lock `Order → Payment → TopUpTransaction`.
+- Langkah G–H adalah mekanisme idempotency terhadap retry Midtrans.
+- `payments.status` menggunakan enum internal `PaymentStatus` (`pending`, `paid`, `challenged`, `failed`, `cancelled`, `expired`, `refunded`) hasil pemetaan `PaymentStatus::fromMidtrans()`, bukan status mentah Midtrans (`settlement`, `deny`, `expire`, `cancel`) yang disimpan pada `payments.provider_status`.
+- **Pembayaran `PAID` tidak otomatis berarti fulfillment `SUCCESS`:** konfirmasi `PAID` pada webhook (`POST /api/webhooks/payment`) atau rekonsiliasi hanya mendispatch job `ProcessTopUp` ke queue (`QUEUE_CONNECTION=database`).
+- Customer di client Next.js melakukan polling berkala (setiap 3 detik, maksimal 2 menit untuk status transisional) atau refresh manual pada halaman `/payment/[orderId]` dan `/orders/[id]`.
 
 ---
 
@@ -108,11 +114,11 @@ flowchart TD
     I --> K
 ```
 
-**Catatan:**
-- Proses ini berjalan asynchronous lewat Laravel Queue, tidak memblokir
-  response ke customer saat pembayaran selesai.
-- `attempt_count` di `top_up_transactions` digunakan untuk membatasi
-  jumlah retry jika status masih `pending`.
+**Catatan & Implementasi Aktual:**
+- Proses ini berjalan asynchronous lewat Laravel Queue (`ProcessTopUp` pada `QUEUE_CONNECTION=database`), tidak memblokir response pembayaran.
+- **Outcome aktual `MockTopUpProvider`:** Hanya memiliki outcome **`success`, `pending`, dan `failed`** (mode: `always_success`, `always_pending`, `always_failed`, `random`). Outcome **`expired` pada diagram MVP di atas tidak tersedia** di `MockTopUpProvider` maupun di `top_up_transactions.status`.
+- **Status aktual `top_up_transactions.status`:** `pending`, `in_flight`, `reconciling`, `success`, `failed`. Apabila provider mengembalikan `pending` atau terjadi error non-definitif saat submit, transaksi ditandai sebagai **`reconciling`** dengan `reconciliation_required = true` untuk mencegah double submission; pemulihan aman dijalankan lewat `TopUpRecoveryService` (`php artisan topups:recover`).
+- **Transparansi Simulasi Demo:** Fulfillment demo melalui `MockTopUpProvider` bersifat simulasi (`sleep(1)`, tanpa pengiriman item atau kode voucher asli). API response (`OrderResource`, `AdminOrderResource`, `AdminTopUpResource`) menyertakan `is_simulated` (`boolean`) dan `environment` (`"demo" | null`).
 
 ---
 
@@ -156,19 +162,30 @@ flowchart TD
     F -- Tidak --> H[Selesai, hanya monitoring]
 ```
 
-> Fitur retry manual oleh admin bersifat opsional di MVP — bisa disebut
-> di README sebagai "future improvement" jika waktu tidak mencukupi.
+> **Catatan Implementasi Aktual (Admin Panel & Operasional):**
+> - Frontend Admin Panel telah mengimplementasikan **8 halaman** (`/admin`, `/admin/games`, `/admin/products`, `/admin/orders`, `/admin/payments`, `/admin/top-ups`, `/admin/users`, `/admin/audit-logs`).
+> - Seluruh endpoint Admin untuk Orders, Payments, Top-Ups, Users, dan Audit Logs di backend bersifat **strictly read-only** (tanpa tombol blind retry di UI). Penanganan transaksi bermasalah dilakukan secara aman lewat Artisan CLI (`php artisan payments:reconcile`, `php artisan topups:recover`, dan `php artisan orders:expire-unpaid`).
 
 ---
 
-## 8. Ringkasan Endpoint yang Terlibat per Flow
+## 8. Ringkasan Endpoint MVP & Kategori Endpoint Aktual
 
-| Flow | Endpoint Utama |
-|---|---|
-| Register/Login | `POST /api/auth/register`, `POST /api/auth/login` |
-| Lihat game & produk | `GET /api/games`, `GET /api/games/{game}`, `GET /api/products` |
-| Validasi akun | `POST /api/games/{game}/validate-account` |
-| Buat order | `POST /api/orders` |
-| Lihat riwayat order | `GET /api/orders`, `GET /api/orders/{order}` |
-| Inisiasi pembayaran | `POST /api/payments` |
-| Webhook pembayaran | `POST /api/webhooks/payment` |
+### 8.1 Ringkasan Endpoint Flow Inti (MVP → Aktual)
+
+| Flow | Endpoint Utama | Catatan Implementasi Aktual |
+|---|---|---|
+| Register/Login | `POST /api/auth/register`, `POST /api/auth/login` | Mengembalikan Sanctum Bearer token (plus `POST /api/auth/logout`, forgot/reset password, verifikasi email) |
+| Lihat game & produk | `GET /api/games`, `GET /api/games/{slug}`, `GET /api/products` | Endpoint detail game menggunakan parameter **`{slug}`** |
+| Validasi akun | `POST /api/games/{game}/validate-account` | Dilindungi `auth:sanctum`; `{game}` numerik; saat ini format-only / MVP stub |
+| Buat & lihat order | `POST /api/orders`, `GET /api/orders`, `GET /api/orders/{order}`, `POST /api/orders/{order}/cancel` | Dilindungi `auth:sanctum` + policy pemilik order, `expires_at` otomatis, serta pembatalan manual terproteksi |
+| Inisiasi pembayaran | `POST /api/payments` | Mengembalikan Snap token Midtrans Sandbox (idempoten untuk token aktif/in-flight) |
+| Webhook pembayaran | `POST /api/webhooks/payment` | Webhook server-to-server Midtrans Sandbox |
+
+### 8.2 Kategori Endpoint Aktual Tambahan (`routes/api.php`)
+
+| Kategori | Prefix / Route | Middleware & Catatan |
+|---|---|---|
+| Profil User | `GET /api/me`, `PUT /api/profile`, `PUT /api/profile/password` | `auth:sanctum` + dedicated rate limiters |
+| Callback Top-Up IAK *(Isolated)* | `POST /api/webhooks/topup/iak` | Event inbox IAK Sandbox (`throttle:webhooks`), **nonaktif secara default** (`IAK_CALLBACK_ENABLED=false`) |
+| Admin Dashboard & Catalog | `/api/admin/dashboard`, `/api/admin/games*`, `/api/admin/products*`, `/api/admin/provider-mappings*` | `auth:sanctum`, `admin`, `throttle:admin` (`provider-mappings` saat ini hanya API backend) |
+| Admin Monitoring *(Read-Only)* | `/api/admin/orders*`, `/api/admin/payments*`, `/api/admin/top-ups*`, `/api/admin/users*`, `/api/admin/audit-logs` | `auth:sanctum`, `admin`, `throttle:admin` |

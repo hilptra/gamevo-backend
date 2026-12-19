@@ -1,0 +1,23 @@
+# systemd service template for TopUp Game Laravel Queue Worker.
+# Copy to /etc/systemd/system/topup-game-worker.service and replace all <placeholders>.
+# Do NOT run Supervisor topup-game-worker simultaneously for the same worker.
+
+[Unit]
+Description=TopUp Game Laravel Queue Worker
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=<deploy_user>
+Group=<deploy_group>
+WorkingDirectory=<app_path>
+ExecStart=<php_binary> <app_path>/artisan queue:work database --sleep=3 --tries=3 --timeout=60 --max-time=3600 --max-jobs=1000
+Restart=always
+RestartSec=5
+TimeoutStopSec=75
+KillMode=mixed
+StandardOutput=append:<app_path>/storage/logs/worker.log
+StandardError=append:<app_path>/storage/logs/worker.log
+
+[Install]
+WantedBy=multi-user.target

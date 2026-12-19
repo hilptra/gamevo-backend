@@ -1,0 +1,73 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - develop
+  pull_request:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Composer, Pint & Pest (SQLite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, xml, ctype, iconv, intl, pdo_sqlite, sqlite3, curl, openssl
+          coverage: none
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Validate composer.json
+        run: composer validate --strict
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Prepare isolated testing environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate --force
+
+      - name: Check formatting with Laravel Pint
+        run: |
+          ./vendor/bin/pint --test \
+            app/Services/Admin \
+            app/Http/Controllers/Api/Admin \
+            app/Http/Requests/Admin \
+            app/Http/Resources/Admin \
+            app/Providers/AppServiceProvider.php \
+            tests/Feature/ProfileRateLimitTest.php \
+            tests/Feature/ScheduleSecurityTest.php \
+            tests/Feature/Admin
+
+      - name: Run Pest test suite (SQLite in-memory)
+        env:
+          APP_ENV: testing
+        run: ./vendor/bin/pest
